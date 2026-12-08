@@ -1,0 +1,10 @@
+{
+  "name": "Strideform",
+  "description": "Mobile-first movement coaching app with guided camera setup, live preview, sample videos, and form review.",
+  "requestFramePermissions": [
+    "camera"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

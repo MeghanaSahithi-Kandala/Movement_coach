@@ -1,0 +1,543 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  Play,
+  Pause,
+  SkipBack,
+  SkipForward,
+  Grid,
+  RotateCcw,
+  Check,
+  Target,
+  BookmarkCheck,
+  ShieldAlert,
+  ChevronLeft,
+} from 'lucide-react';
+import { getMovementById } from '../data/movements';
+import { CueReviewStatus, RecordedSession } from '../types/coaching';
+import { drawSampleMovementFrame } from '../utils/sampleMotionRenderer';
+
+interface CoachingReviewViewProps {
+  session: RecordedSession;
+  onUpdateSession: (updated: RecordedSession) => void;
+  onRecordAgain: () => void;
+  onChangeMovement: () => void;
+}
+
+const SPEEDS = [0.25, 0.5, 1] as const;
+
+export function CoachingReviewView({
+  session,
+  onUpdateSession,
+  onRecordAgain,
+  onChangeMovement,
+}: CoachingReviewViewProps) {
+  const movement = getMovementById(session.movementId);
+
+  const [isPlaying, setIsPlaying] = useState<boolean>(true);
+  const [speed, setSpeed] = useState<(typeof SPEEDS)[number]>(0.5);
+  const [showOverlay, setShowOverlay] = useState<boolean>(true);
+  const [currentTime, setCurrentTime] = useState<number>(0);
+  const [videoDuration, setVideoDuration] = useState<number>(session.durationSec);
+  const [activePhaseLabel, setActivePhaseLabel] = useState<string>(movement.phases[0]?.label ?? '');
+  const [angleReadout, setAngleReadout] = useState<string>('');
+  const [savedToast, setSavedToast] = useState<boolean>(false);
+
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const sampleTimeRef = useRef<number>(0);
+
+  const hasLiveVideo = session.source === 'camera' && Boolean(session.videoUrl);
+
+  // Sync live video playback speed & play/pause
+  useEffect(() => {
+    if (!hasLiveVideo || !videoRef.current) return;
+    videoRef.current.playbackRate = speed;
+    if (isPlaying) {
+      videoRef.current.play().catch(() => {});
+    } else {
+      videoRef.current.pause();
+    }
+  }, [hasLiveVideo, speed, isPlaying]);
+
+  // Sample video scrubbable canvas playback loop
+  useEffect(() => {
+    if (hasLiveVideo) return;
+
+    let rafId = 0;
+    let lastTs = performance.now();
+    let lastUiSync = 0;
+
+    const totalLen = Math.max(movement.cycleDurationSec, session.durationSec);
+
+    const drawFrame = (now: number) => {
+      const dt = Math.min(0.1, (now - lastTs) / 1000);
+      lastTs = now;
+
+      if (isPlaying) {
+        sampleTimeRef.current = (sampleTimeRef.current + dt * speed) % totalLen;
+      }
+
+      const canvas = canvasRef.current;
+      if (canvas) {
+        const rect = canvas.getBoundingClientRect();
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const w = Math.max(320, Math.round(rect.width * dpr));
+        const h = Math.max(400, Math.round(rect.height * dpr));
+        if (canvas.width !== w || canvas.height !== h) {
+          canvas.width = w;
+          canvas.height = h;
+        }
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          const offset = session.sampleStartOffsetSec ?? 0;
+          const info = drawSampleMovementFrame(
+            ctx,
+            canvas.width,
+            canvas.height,
+            session.movementId,
+            offset + sampleTimeRef.current,
+            {
+              showGuides: showOverlay,
+              showKinematics: showOverlay,
+            }
+          );
+
+          if (now - lastUiSync > 90) {
+            lastUiSync = now;
+            setCurrentTime(sampleTimeRef.current);
+            setActivePhaseLabel(info.phaseLabel);
+            setAngleReadout(`${info.keyAngleLabel} ${info.keyAngleDeg}°`);
+          }
+        }
+      }
+
+      rafId = requestAnimationFrame(drawFrame);
+    };
+
+    rafId = requestAnimationFrame(drawFrame);
+    return () => cancelAnimationFrame(rafId);
+  }, [hasLiveVideo, isPlaying, speed, showOverlay, session, movement.cycleDurationSec]);
+
+  const effectiveDuration = Math.max(1, hasLiveVideo ? videoDuration : Math.max(movement.cycleDurationSec, session.durationSec));
+
+  const seekTo = (timeSec: number) => {
+    const clamped = Math.max(0, Math.min(effectiveDuration, timeSec));
+    setCurrentTime(clamped);
+    if (hasLiveVideo && videoRef.current) {
+      videoRef.current.currentTime = clamped;
+    } else {
+      sampleTimeRef.current = clamped;
+    }
+  };
+
+  const stepFrame = (dir: -1 | 1) => {
+    setIsPlaying(false);
+    seekTo(currentTime + dir * 0.08);
+  };
+
+  const jumpToPhase = (atProgress: number) => {
+    setIsPlaying(false);
+    const cycleTarget = atProgress * (hasLiveVideo ? effectiveDuration : movement.cycleDurationSec);
+    seekTo(cycleTarget);
+  };
+
+  const setCueStatus = (checkpointId: string, nextStatus: CueReviewStatus) => {
+    const current = session.cueStatuses[checkpointId] ?? 'unchecked';
+    const toggled: CueReviewStatus = current === nextStatus ? 'unchecked' : nextStatus;
+    onUpdateSession({
+      ...session,
+      cueStatuses: {
+        ...session.cueStatuses,
+        [checkpointId]: toggled,
+      },
+    });
+  };
+
+  const handleNotesChange = (notes: string) => {
+    onUpdateSession({
+      ...session,
+      notes,
+    });
+  };
+
+  const handleSaveAck = () => {
+    onUpdateSession(session);
+    setSavedToast(true);
+    window.setTimeout(() => setSavedToast(false), 2200);
+  };
+
+  const focusCount = Object.values(session.cueStatuses).filter((s) => s === 'focus').length;
+  const solidCount = Object.values(session.cueStatuses).filter((s) => s === 'solid').length;
+
+  return (
+    <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 pt-4 sm:pt-7 pb-14">
+      {/* Header Row */}
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-5">
+        <div className="flex items-center gap-2 min-w-0">
+          <button
+            type="button"
+            onClick={onRecordAgain}
+            className="min-h-[44px] min-w-[44px] -ml-2 rounded-xl inline-flex items-center justify-center text-[#525E6C] hover:text-[#11161C] hover:bg-white transition-colors"
+            aria-label="Back to camera setup"
+          >
+            <ChevronLeft className="w-5 h-5" />
+          </button>
+          <div className="min-w-0">
+            <h1 className="font-display text-xl sm:text-2xl font-semibold text-[#11161C] tracking-tight truncate">
+              {movement.name} coaching review
+            </h1>
+            <p className="text-xs text-[#525E6C] tabular-nums">
+              {session.source === 'camera' ? 'Recorded clip' : 'Sample clip'} · {session.durationSec.toFixed(1)}s · Camera {session.cameraSteadinessLabel.toLowerCase()} ({session.stabilityPercent}%)
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={onRecordAgain}
+            className="min-h-[44px] px-4 py-2 rounded-xl bg-[#E84A27] hover:bg-[#CF3D1D] text-white text-sm font-semibold inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
+          >
+            <RotateCcw className="w-4 h-4" aria-hidden="true" />
+            <span>Record Another Rep</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Main 2-column Review Workspace */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        {/* LEFT: Interactive Slow-Mo Playback Viewport */}
+        <div className="lg:col-span-6 space-y-4">
+          <div className="rounded-3xl overflow-hidden bg-[#0E1114] border border-[#1E242B]">
+            <div className="relative aspect-[3/4] sm:aspect-[4/4.5] max-h-[62vh] w-full bg-[#0E1114]">
+              {hasLiveVideo ? (
+                <video
+                  ref={videoRef}
+                  src={session.videoUrl}
+                  loop
+                  playsInline
+                  muted
+                  onLoadedMetadata={(e) => {
+                    const dur = e.currentTarget.duration;
+                    if (Number.isFinite(dur) && dur > 0) {
+                      setVideoDuration(dur);
+                    }
+                  }}
+                  onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                <canvas
+                  ref={canvasRef}
+                  className="w-full h-full block"
+                  aria-label={`Playback review of ${movement.name}`}
+                />
+              )}
+
+              {/* Optional alignment grid overlay on live video */}
+              {hasLiveVideo && showOverlay && (
+                <svg
+                  viewBox="0 0 360 480"
+                  preserveAspectRatio="none"
+                  className="pointer-events-none absolute inset-0 w-full h-full"
+                  aria-hidden="true"
+                >
+                  <line x1="180" y1="24" x2="180" y2="456" stroke="rgba(232,74,39,0.65)" strokeWidth="1.2" strokeDasharray="5 5" />
+                  <line x1="24" y1="160" x2="336" y2="160" stroke="rgba(255,255,255,0.22)" strokeWidth="1" />
+                  <line x1="24" y1="260" x2="336" y2="260" stroke="rgba(255,255,255,0.22)" strokeWidth="1" />
+                  <line x1="24" y1="360" x2="336" y2="360" stroke="rgba(255,255,255,0.22)" strokeWidth="1" />
+                </svg>
+              )}
+
+              {/* Subtle playback top overlay */}
+              <div className="absolute top-0 inset-x-0 px-4 pt-3 pb-7 bg-gradient-to-b from-black/70 to-transparent flex items-center justify-between text-xs text-white">
+                <span className="font-medium">
+                  {hasLiveVideo ? 'Slow-motion review' : `Phase: ${activePhaseLabel}`}
+                </span>
+                <span className="font-mono tabular-nums text-white/85">
+                  {hasLiveVideo
+                    ? `${currentTime.toFixed(1)}s / ${effectiveDuration.toFixed(1)}s`
+                    : angleReadout}
+                </span>
+              </div>
+            </div>
+
+            {/* Scrubber & Playback Controls */}
+            <div className="p-4 bg-[#12161B] border-t border-white/10 space-y-3">
+              <div>
+                <input
+                  type="range"
+                  min={0}
+                  max={effectiveDuration}
+                  step={0.02}
+                  value={Math.min(currentTime, effectiveDuration)}
+                  onChange={(e) => {
+                    setIsPlaying(false);
+                    seekTo(parseFloat(e.target.value));
+                  }}
+                  aria-label="Scrub movement timeline"
+                  className="w-full accent-[#E84A27] h-2 bg-white/15 rounded-lg cursor-pointer"
+                />
+                <div className="mt-1.5 flex items-center justify-between text-[11px] font-mono text-white/65 tabular-nums">
+                  <span>{currentTime.toFixed(1)}s</span>
+                  <span>{effectiveDuration.toFixed(1)}s</span>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                {/* Transport controls */}
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => stepFrame(-1)}
+                    className="min-h-[44px] min-w-[44px] rounded-xl bg-white/8 hover:bg-white/15 text-white flex items-center justify-center transition-colors"
+                    aria-label="Step back one frame"
+                  >
+                    <SkipBack className="w-4 h-4" />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setIsPlaying((p) => !p)}
+                    className="min-h-[44px] px-4 rounded-xl bg-white text-[#11161C] hover:bg-white/90 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                  >
+                    {isPlaying ? (
+                      <>
+                        <Pause className="w-4 h-4" aria-hidden="true" />
+                        <span>Pause</span>
+                      </>
+                    ) : (
+                      <>
+                        <Play className="w-4 h-4" aria-hidden="true" />
+                        <span>Play</span>
+                      </>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => stepFrame(1)}
+                    className="min-h-[44px] min-w-[44px] rounded-xl bg-white/8 hover:bg-white/15 text-white flex items-center justify-center transition-colors"
+                    aria-label="Step forward one frame"
+                  >
+                    <SkipForward className="w-4 h-4" />
+                  </button>
+                </div>
+
+                {/* Speed & Guide Overlay */}
+                <div className="flex items-center gap-1.5">
+                  <div className="inline-flex items-center p-0.5 rounded-xl bg-white/8" role="group" aria-label="Playback speed">
+                    {SPEEDS.map((s) => (
+                      <button
+                        key={s}
+                        type="button"
+                        onClick={() => setSpeed(s)}
+                        className={`min-h-[38px] px-2.5 rounded-lg font-mono text-xs tabular-nums transition-colors ${
+                          speed === s
+                            ? 'bg-[#E84A27] text-white font-semibold'
+                            : 'text-white/75 hover:text-white'
+                        }`}
+                      >
+                        {s}×
+                      </button>
+                    ))}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowOverlay((v) => !v)}
+                    aria-pressed={showOverlay}
+                    aria-label="Toggle alignment overlay"
+                    className={`min-h-[42px] min-w-[42px] rounded-xl flex items-center justify-center transition-colors ${
+                      showOverlay
+                        ? 'bg-white/18 text-white'
+                        : 'bg-white/8 text-white/60 hover:text-white'
+                    }`}
+                  >
+                    <Grid className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Clickable Phase Jump Bar */}
+          <section
+            aria-label="Movement phase checkpoints"
+            className="rounded-2xl bg-white border border-[#E4E8ED] p-4 sm:p-5"
+          >
+            <h2 className="font-display text-sm font-semibold text-[#11161C] mb-3">
+              Jump to phase
+            </h2>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              {movement.phases.map((phase) => (
+                <button
+                  key={phase.id}
+                  type="button"
+                  onClick={() => jumpToPhase(phase.atProgress)}
+                  className="min-h-[44px] px-3 py-2 rounded-xl bg-[#F3F5F7] hover:bg-[#E7EBF0] text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#11161C]"
+                >
+                  <span className="block text-xs font-semibold text-[#11161C] truncate">
+                    {phase.label}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </section>
+        </div>
+
+        {/* RIGHT: Coaching Cues, Self-Check & Practice Drill */}
+        <div className="lg:col-span-6 space-y-5">
+          {/* Capture Quality Summary (Real measured metrics, no fake AI scores) */}
+          <section className="rounded-2xl bg-white border border-[#E4E8ED] p-5">
+            <h2 className="font-display text-base font-semibold text-[#11161C]">
+              Clip overview
+            </h2>
+            <dl className="mt-3 grid grid-cols-3 gap-3 pt-3 border-t border-[#ECEFF3]">
+              <div>
+                <dt className="text-xs text-[#525E6C]">Camera steadiness</dt>
+                <dd className="mt-1 font-display text-base sm:text-lg font-semibold text-[#11161C] tabular-nums">
+                  {session.stabilityPercent}%
+                </dd>
+                <dd className="text-xs text-[#525E6C]">{session.cameraSteadinessLabel}</dd>
+              </div>
+              <div>
+                <dt className="text-xs text-[#525E6C]">Clip length</dt>
+                <dd className="mt-1 font-display text-base sm:text-lg font-semibold text-[#11161C] tabular-nums">
+                  {session.durationSec.toFixed(1)}s
+                </dd>
+                <dd className="text-xs text-[#525E6C]">{movement.recommendedAngle}</dd>
+              </div>
+              <div>
+                <dt className="text-xs text-[#525E6C]">Self-check</dt>
+                <dd className="mt-1 font-display text-base sm:text-lg font-semibold text-[#11161C] tabular-nums">
+                  {solidCount + focusCount}/{movement.checkpoints.length}
+                </dd>
+                <dd className="text-xs text-[#525E6C]">
+                  {focusCount > 0 ? `${focusCount} to focus on` : 'Cues reviewed'}
+                </dd>
+              </div>
+            </dl>
+          </section>
+
+          {/* Interactive Movement Coaching Checkpoints */}
+          <section className="rounded-2xl bg-white border border-[#E4E8ED] p-5 sm:p-6">
+            <div className="flex items-baseline justify-between gap-2">
+              <h2 className="font-display text-lg font-semibold text-[#11161C]">
+                Coaching cues to check
+              </h2>
+              <span className="text-xs text-[#525E6C]">Pause video at key phases</span>
+            </div>
+
+            <div className="mt-4 divide-y divide-[#ECEFF3]">
+              {movement.checkpoints.map((cp, index) => {
+                const status = session.cueStatuses[cp.id] ?? 'unchecked';
+                return (
+                  <div key={cp.id} className="py-4 first:pt-1 last:pb-1">
+                    <h3 className="text-sm font-semibold text-[#11161C]">
+                      {index + 1}. {cp.title}
+                    </h3>
+                    <p className="mt-1 text-sm text-[#525E6C] leading-relaxed">
+                      <span className="font-medium text-[#11161C]">Look for:</span> {cp.lookFor}
+                    </p>
+                    <p className="mt-1.5 text-sm text-[#11161C] leading-relaxed">
+                      <span className="font-medium text-[#E84A27]">Try next rep:</span> {cp.cue}
+                    </p>
+
+                    <div className="mt-3 flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setCueStatus(cp.id, 'solid')}
+                        aria-pressed={status === 'solid'}
+                        className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 border transition-colors ${
+                          status === 'solid'
+                            ? 'bg-[#157F55] text-white border-[#157F55]'
+                            : 'bg-white text-[#11161C] border-[#DCE1E8] hover:bg-[#F4F6F8]'
+                        }`}
+                      >
+                        <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Looks solid</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setCueStatus(cp.id, 'focus')}
+                        aria-pressed={status === 'focus'}
+                        className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 border transition-colors ${
+                          status === 'focus'
+                            ? 'bg-[#11161C] text-white border-[#11161C]'
+                            : 'bg-white text-[#11161C] border-[#DCE1E8] hover:bg-[#F4F6F8]'
+                        }`}
+                      >
+                        <Target className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Practice next</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+
+          {/* Practice Drill & Notes */}
+          <section className="rounded-2xl bg-white border border-[#E4E8ED] p-5 sm:p-6 space-y-4">
+            <div>
+              <p className="text-xs font-medium text-[#525E6C]">Recommended practice drill</p>
+              <h2 className="mt-0.5 font-display text-base font-semibold text-[#11161C]">
+                {movement.practiceDrill.title}
+              </h2>
+              <p className="mt-1 text-sm text-[#525E6C] leading-relaxed">
+                {movement.practiceDrill.description}
+              </p>
+            </div>
+
+            <div className="pt-4 border-t border-[#ECEFF3]">
+              <label
+                htmlFor="session-note"
+                className="block text-xs font-semibold text-[#11161C] mb-1.5"
+              >
+                Personal coaching note (saved locally)
+              </label>
+              <textarea
+                id="session-note"
+                rows={2}
+                value={session.notes}
+                onChange={(e) => handleNotesChange(e.target.value)}
+                placeholder="e.g., Slow down the first half of the descent on the next set…"
+                className="w-full rounded-xl border border-[#DCE1E8] bg-[#F9FAFB] px-3.5 py-2.5 text-sm text-[#11161C] placeholder:text-[#7D8998] focus:bg-white focus:border-[#11161C] focus:outline-none"
+              />
+
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
+                <button
+                  type="button"
+                  onClick={handleSaveAck}
+                  className="min-h-[44px] px-4 py-2 rounded-xl bg-[#11161C] hover:bg-[#242C36] text-white text-sm font-medium inline-flex items-center gap-2 transition-colors whitespace-nowrap"
+                >
+                  <BookmarkCheck className="w-4 h-4" aria-hidden="true" />
+                  <span>{savedToast ? 'Saved to Sessions' : 'Save Note'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onChangeMovement}
+                  className="min-h-[44px] px-3.5 py-2 rounded-xl text-sm font-medium text-[#525E6C] hover:text-[#11161C] transition-colors whitespace-nowrap"
+                >
+                  Switch movement
+                </button>
+              </div>
+            </div>
+          </section>
+
+          {/* Non-Medical Disclaimer */}
+          <div className="rounded-2xl bg-[#F0F2F5] border border-[#E2E6EC] p-4 flex items-start gap-3 text-xs text-[#525E6C] leading-relaxed">
+            <ShieldAlert className="w-4 h-4 text-[#525E6C] shrink-0 mt-0.5" aria-hidden="true" />
+            <p>
+              <strong className="font-semibold text-[#11161C]">Not medical advice or diagnosis.</strong>{' '}
+              These movement cues support everyday exercise technique awareness only. They do not evaluate injuries or diagnose medical conditions. Stop immediately if you feel sharp pain and consult a qualified clinician.
+            </p>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

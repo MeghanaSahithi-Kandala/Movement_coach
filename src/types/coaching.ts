@@ -48,6 +48,30 @@ export interface MovementDefinition {
   };
 }
 
+export interface MovementObservationCheck {
+  label: string;
+  status: string;
+  explanation: string;
+}
+
+export interface PoseClipAnalysis {
+  sourceLabel: 'Live pose tracking' | 'Sample demo clip';
+  totalFrames: number;
+  clearFramesUsed: number;
+  ignoredLowConfidenceFrames: number;
+  landingFramesAnalyzed: number;
+  avgConfidencePercent: number;
+  hasLowerBodyData: boolean;
+  jumpDetected: boolean;
+  peakLandingTimeSec?: number;
+  kneeBendDeg?: number;
+  leftKneeBendDeg?: number;
+  rightKneeBendDeg?: number;
+  kneeBendCheck?: MovementObservationCheck;
+  inwardKneeCheck?: MovementObservationCheck;
+  summary: string;
+}
+
 export interface RecordedSession {
   id: string;
   movementId: MovementId;
@@ -60,6 +84,7 @@ export interface RecordedSession {
   videoUrl?: string;
   /** Duration of the recorded clip for sample playback */
   sampleStartOffsetSec?: number;
+  poseAnalysis?: PoseClipAnalysis;
   cueStatuses: Record<string, CueReviewStatus>;
   notes: string;
 }

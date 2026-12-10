@@ -9,7 +9,7 @@ import { loadSavedSessions, saveSessionsList } from './utils/sessionStorage';
 
 export default function App() {
   const [view, setView] = useState<AppView>('select');
-  const [selectedMovementId, setSelectedMovementId] = useState<MovementId>('squat');
+  const [selectedMovementId, setSelectedMovementId] = useState<MovementId>('jump_landing');
   const [preferredSource, setPreferredSource] = useState<PreviewSource>('camera');
   const [sessions, setSessions] = useState<RecordedSession[]>(() => loadSavedSessions());
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);

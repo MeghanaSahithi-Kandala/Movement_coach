@@ -135,6 +135,14 @@ export function CoachingReviewView({
     seekTo(currentTime + dir * 0.08);
   };
 
+  const handleReplay = () => {
+    seekTo(0);
+    setIsPlaying(true);
+    if (hasLiveVideo && videoRef.current) {
+      videoRef.current.play().catch(() => {});
+    }
+  };
+
   const jumpToPhase = (atProgress: number) => {
     setIsPlaying(false);
     const cycleTarget = atProgress * (hasLiveVideo ? effectiveDuration : movement.cycleDurationSec);
@@ -322,6 +330,16 @@ export function CoachingReviewView({
                   >
                     <SkipForward className="w-4 h-4" />
                   </button>
+
+                  <button
+                    type="button"
+                    onClick={handleReplay}
+                    className="min-h-[44px] px-3 rounded-xl bg-white/10 hover:bg-white/18 text-white text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                    aria-label="Replay clip from start"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Replay</span>
+                  </button>
                 </div>
 
                 {/* Speed & Guide Overlay */}
@@ -388,6 +406,88 @@ export function CoachingReviewView({
 
         {/* RIGHT: Coaching Cues, Self-Check & Practice Drill */}
         <div className="lg:col-span-6 space-y-5">
+          {/* Pose & Jump-Landing Observations Card (computed in-browser; observations + confidence only) */}
+          {session.poseAnalysis && (
+            <section className="rounded-2xl bg-white border border-[#E4E8ED] p-5 space-y-4">
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <h2 className="font-display text-base font-semibold text-[#11161C]">
+                  Landing movement observations
+                </h2>
+                <span className="text-xs font-medium text-[#525E6C] tabular-nums">
+                  {session.poseAnalysis.sourceLabel} · {session.poseAnalysis.avgConfidencePercent}% confidence
+                </span>
+              </div>
+
+              <p className="text-sm text-[#11161C] leading-relaxed">
+                {session.poseAnalysis.summary}
+              </p>
+
+              <dl className="grid grid-cols-3 gap-3 pt-3 border-t border-[#ECEFF3]">
+                <div>
+                  <dt className="text-xs text-[#525E6C]">Landing frames</dt>
+                  <dd className="mt-1 font-display text-base font-semibold text-[#11161C] tabular-nums">
+                    {session.poseAnalysis.landingFramesAnalyzed}
+                  </dd>
+                  <dd className="text-xs text-[#525E6C]">Clear frames used</dd>
+                </div>
+                <div>
+                  <dt className="text-xs text-[#525E6C]">Filtered out</dt>
+                  <dd className="mt-1 font-display text-base font-semibold text-[#11161C] tabular-nums">
+                    {session.poseAnalysis.ignoredLowConfidenceFrames}
+                  </dd>
+                  <dd className="text-xs text-[#525E6C]">Low-conf ignored</dd>
+                </div>
+                <div>
+                  <dt className="text-xs text-[#525E6C]">Tracking conf</dt>
+                  <dd className="mt-1 font-display text-base font-semibold text-[#11161C] tabular-nums">
+                    {session.poseAnalysis.avgConfidencePercent}%
+                  </dd>
+                  <dd className="text-xs text-[#525E6C]">Avg clear frame</dd>
+                </div>
+              </dl>
+
+              {session.poseAnalysis.hasLowerBodyData && (
+                <div className="space-y-3 pt-3 border-t border-[#ECEFF3]">
+                  {session.poseAnalysis.kneeBendCheck && (
+                    <div className="rounded-xl bg-[#F7F8FA] border border-[#E4E8ED] p-3.5">
+                      <div className="flex items-baseline justify-between gap-2">
+                        <h3 className="text-xs font-semibold text-[#525E6C] uppercase tracking-wide">
+                          {session.poseAnalysis.kneeBendCheck.label}
+                        </h3>
+                        <span className="text-xs font-semibold text-[#11161C]">
+                          {session.poseAnalysis.kneeBendCheck.status}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-xs sm:text-sm text-[#11161C] leading-relaxed">
+                        {session.poseAnalysis.kneeBendCheck.explanation}
+                      </p>
+                    </div>
+                  )}
+
+                  {session.poseAnalysis.inwardKneeCheck && (
+                    <div className="rounded-xl bg-[#F7F8FA] border border-[#E4E8ED] p-3.5">
+                      <div className="flex items-baseline justify-between gap-2">
+                        <h3 className="text-xs font-semibold text-[#525E6C] uppercase tracking-wide">
+                          {session.poseAnalysis.inwardKneeCheck.label}
+                        </h3>
+                        <span className="text-xs font-semibold text-[#11161C]">
+                          {session.poseAnalysis.inwardKneeCheck.status}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-xs sm:text-sm text-[#11161C] leading-relaxed">
+                        {session.poseAnalysis.inwardKneeCheck.explanation}
+                      </p>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <p className="text-[11px] text-[#525E6C] leading-relaxed">
+                Movement observations and pose tracking confidence only — does not calculate injury risk or diagnose any injury.
+              </p>
+            </section>
+          )}
+
           {/* Capture Quality Summary (Real measured metrics, no fake AI scores) */}
           <section className="rounded-2xl bg-white border border-[#E4E8ED] p-5">
             <h2 className="font-display text-base font-semibold text-[#11161C]">

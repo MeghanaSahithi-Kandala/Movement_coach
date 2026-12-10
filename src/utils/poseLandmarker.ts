@@ -5,6 +5,13 @@ import {
   PoseLandmarker,
   PoseLandmarkerOptions,
 } from '@mediapipe/tasks-vision';
+import { PoseClipAnalysis } from '../types/coaching';
+
+export interface RecordedPoseFrame {
+  timeSec: number;
+  landmarks: NormalizedLandmark[] | null;
+  confidencePercent: number;
+}
 
 export const MEDIAPIPE_WASM_BASE_PATH = '/mediapipe/wasm';
 export const POSE_LANDMARKER_MODEL_URL =
@@ -134,4 +141,286 @@ export function drawPoseSkeleton(
     lineWidth: 1.5,
     radius: 4,
   });
+}
+
+function jointAngleDeg(
+  a: NormalizedLandmark,
+  vertex: NormalizedLandmark,
+  b: NormalizedLandmark
+): number {
+  const v1x = a.x - vertex.x;
+  const v1y = a.y - vertex.y;
+  const v2x = b.x - vertex.x;
+  const v2y = b.y - vertex.y;
+  const dot = v1x * v2x + v1y * v2y;
+  const mag1 = Math.hypot(v1x, v1y) || 1;
+  const mag2 = Math.hypot(v2x, v2y) || 1;
+  const cos = Math.max(-1, Math.min(1, dot / (mag1 * mag2)));
+  return Math.round((Math.acos(cos) * 180) / Math.PI);
+}
+
+const MIN_LANDMARK_CONFIDENCE = 0.6;
+const MIN_FRAME_CONFIDENCE_PERCENT = 60;
+const MIN_CLEAR_LANDING_FRAMES = 3;
+const LOWER_BODY_INDICES = [23, 24, 25, 26, 27, 28] as const;
+
+interface ClearLowerBodyFrame {
+  timeSec: number;
+  confidencePercent: number;
+  leftKneeBendDeg: number;
+  rightKneeBendDeg: number;
+  avgKneeBendDeg: number;
+  ankleY: number;
+  ankleSpan: number;
+  kneeSpan: number;
+  hipSpan: number;
+}
+
+function isClearLowerBodyLandmark(lm: NormalizedLandmark | undefined): lm is NormalizedLandmark {
+  if (!lm) return false;
+  if ((lm.visibility ?? 0) < MIN_LANDMARK_CONFIDENCE) return false;
+  return !isOutOfFrame(lm);
+}
+
+function buildKneeBendCheck(
+  avgKneeBendDeg: number,
+  leftBendDeg: number,
+  rightBendDeg: number,
+  frameCount: number
+) {
+  if (avgKneeBendDeg >= 35) {
+    return {
+      label: 'Knee bend',
+      status: `Soft bend (~${avgKneeBendDeg}°)`,
+      explanation: `Across ${frameCount} clear landing frames, knees bent ~${avgKneeBendDeg}° (L ${leftBendDeg}° / R ${rightBendDeg}°), showing clear flexion to absorb the landing.`,
+    };
+  }
+  if (avgKneeBendDeg >= 20) {
+    return {
+      label: 'Knee bend',
+      status: `Moderate bend (~${avgKneeBendDeg}°)`,
+      explanation: `Across ${frameCount} clear landing frames, knees bent ~${avgKneeBendDeg}° (L ${leftBendDeg}° / R ${rightBendDeg}°). Bending slightly deeper can help soften the catch.`,
+    };
+  }
+  return {
+    label: 'Knee bend',
+    status: `Minimal bend (~${avgKneeBendDeg}°)`,
+    explanation: `Across ${frameCount} clear landing frames, knees stayed relatively straight (~${avgKneeBendDeg}° bend; L ${leftBendDeg}° / R ${rightBendDeg}°).`,
+  };
+}
+
+function buildInwardKneeCheck(landingFrames: ClearLowerBodyFrame[]) {
+  const avgAnkleSpan =
+    landingFrames.reduce((sum, f) => sum + f.ankleSpan, 0) / landingFrames.length;
+  const avgKneeSpan =
+    landingFrames.reduce((sum, f) => sum + f.kneeSpan, 0) / landingFrames.length;
+  const avgHipSpan =
+    landingFrames.reduce((sum, f) => sum + f.hipSpan, 0) / landingFrames.length;
+
+  const stanceRef = Math.max(avgAnkleSpan, avgHipSpan);
+  if (stanceRef < 0.045) {
+    return {
+      label: 'Inward knee movement',
+      status: 'Side angle — not measurable',
+      explanation:
+        'Left-to-right knee separation is too narrow to observe from a side camera angle. Use a front or 45° angle to check inward knee movement.',
+    };
+  }
+
+  const baseWidth = Math.max(avgAnkleSpan, avgHipSpan * 0.85);
+  const ratioPercent = Math.round((avgKneeSpan / baseWidth) * 100);
+
+  if (ratioPercent >= 88) {
+    return {
+      label: 'Inward knee movement',
+      status: 'Aligned',
+      explanation: `Across ${landingFrames.length} clear landing frames, knee width averaged ${ratioPercent}% of ankle stance width — no inward knee drift observed.`,
+    };
+  }
+  if (ratioPercent >= 74) {
+    return {
+      label: 'Inward knee movement',
+      status: 'Slight inward movement',
+      explanation: `Across ${landingFrames.length} clear landing frames, knee width narrowed to ${ratioPercent}% of ankle stance width, showing slight inward movement.`,
+    };
+  }
+  return {
+    label: 'Inward knee movement',
+    status: 'Noticeable inward movement',
+    explanation: `Across ${landingFrames.length} clear landing frames, knee width narrowed to ${ratioPercent}% of ankle stance width, showing noticeable inward knee movement.`,
+  };
+}
+
+/**
+ * Analyzes several clear, high-confidence MediaPipe pose frames during landing
+ * strictly in the browser. Ignores low-confidence frames and returns movement
+ * observations and tracking confidence only (no injury risk or diagnosis).
+ */
+export function analyzeRecordedPoseFrames(frames: RecordedPoseFrame[]): PoseClipAnalysis {
+  const totalFrames = frames.length;
+
+  const clearFrames: ClearLowerBodyFrame[] = frames
+    .map((f) => {
+      if (!f.landmarks || f.landmarks.length < 29) return null;
+      if (f.confidencePercent < MIN_FRAME_CONFIDENCE_PERCENT) return null;
+
+      const lm = f.landmarks;
+      const allLowerBodyClear = LOWER_BODY_INDICES.every((idx) =>
+        isClearLowerBodyLandmark(lm[idx])
+      );
+      if (!allLowerBodyClear) return null;
+
+      const leftKneeInterior = jointAngleDeg(lm[23], lm[25], lm[27]);
+      const rightKneeInterior = jointAngleDeg(lm[24], lm[26], lm[28]);
+      const leftKneeBendDeg = Math.max(0, 180 - leftKneeInterior);
+      const rightKneeBendDeg = Math.max(0, 180 - rightKneeInterior);
+
+      return {
+        timeSec: f.timeSec,
+        confidencePercent: f.confidencePercent,
+        leftKneeBendDeg,
+        rightKneeBendDeg,
+        avgKneeBendDeg: (leftKneeBendDeg + rightKneeBendDeg) / 2,
+        ankleY: (lm[27].y + lm[28].y) / 2,
+        ankleSpan: Math.abs(lm[27].x - lm[28].x),
+        kneeSpan: Math.abs(lm[25].x - lm[26].x),
+        hipSpan: Math.abs(lm[23].x - lm[24].x),
+      };
+    })
+    .filter((item): item is ClearLowerBodyFrame => item !== null);
+
+  const clearFramesUsed = clearFrames.length;
+  const ignoredLowConfidenceFrames = Math.max(0, totalFrames - clearFramesUsed);
+
+  const avgConfidencePercent =
+    clearFramesUsed > 0
+      ? Math.round(
+          clearFrames.reduce((acc, f) => acc + f.confidencePercent, 0) / clearFramesUsed
+        )
+      : 0;
+
+  if (clearFramesUsed < MIN_CLEAR_LANDING_FRAMES) {
+    return {
+      sourceLabel: 'Live pose tracking',
+      totalFrames,
+      clearFramesUsed,
+      ignoredLowConfidenceFrames,
+      landingFramesAnalyzed: 0,
+      avgConfidencePercent,
+      hasLowerBodyData: false,
+      jumpDetected: false,
+      summary:
+        totalFrames === 0
+          ? 'No frames were captured. Step into full view and record again.'
+          : `Only ${clearFramesUsed} clear lower-body frame${clearFramesUsed === 1 ? '' : 's'} passed confidence filtering (${ignoredLowConfidenceFrames} low-confidence or clipped frames ignored). Step back with full body in good lighting and try again.`,
+    };
+  }
+
+  let minAnkleY = Infinity;
+  let maxAnkleY = -Infinity;
+  let peakAirIndex = 0;
+
+  clearFrames.forEach((f, idx) => {
+    if (f.ankleY < minAnkleY) {
+      minAnkleY = f.ankleY;
+      peakAirIndex = idx;
+    }
+    if (f.ankleY > maxAnkleY) {
+      maxAnkleY = f.ankleY;
+    }
+  });
+
+  const jumpDetected = maxAnkleY - minAnkleY >= 0.04;
+  const searchStart = jumpDetected ? peakAirIndex : 0;
+
+  // Locate peak landing flexion (greatest average knee bend) after takeoff
+  let landingPeakIdx = searchStart;
+  let maxKneeBend = -Infinity;
+  for (let i = searchStart; i < clearFrames.length; i++) {
+    if (clearFrames[i].avgKneeBendDeg > maxKneeBend) {
+      maxKneeBend = clearFrames[i].avgKneeBendDeg;
+      landingPeakIdx = i;
+    }
+  }
+
+  // Select a multi-frame window (up to 7 clear frames) spanning the landing phase
+  const halfWindow = 3;
+  const windowStart = Math.max(searchStart, landingPeakIdx - halfWindow);
+  const windowEnd = Math.min(clearFrames.length, landingPeakIdx + halfWindow + 1);
+  let landingWindow = clearFrames.slice(windowStart, windowEnd);
+  if (landingWindow.length < MIN_CLEAR_LANDING_FRAMES) {
+    const fallbackStart = Math.max(0, clearFrames.length - Math.min(5, clearFrames.length));
+    landingWindow = clearFrames.slice(fallbackStart);
+  }
+
+  const landingFramesAnalyzed = landingWindow.length;
+  const leftKneeBendDeg = Math.round(
+    landingWindow.reduce((sum, f) => sum + f.leftKneeBendDeg, 0) / landingFramesAnalyzed
+  );
+  const rightKneeBendDeg = Math.round(
+    landingWindow.reduce((sum, f) => sum + f.rightKneeBendDeg, 0) / landingFramesAnalyzed
+  );
+  const kneeBendDeg = Math.round((leftKneeBendDeg + rightKneeBendDeg) / 2);
+
+  const kneeBendCheck = buildKneeBendCheck(
+    kneeBendDeg,
+    leftKneeBendDeg,
+    rightKneeBendDeg,
+    landingFramesAnalyzed
+  );
+  const inwardKneeCheck = buildInwardKneeCheck(landingWindow);
+  const peakFrame = clearFrames[landingPeakIdx];
+
+  const summary = jumpDetected
+    ? `Analyzed ${landingFramesAnalyzed} clear landing frames around ${peakFrame.timeSec.toFixed(1)}s (${ignoredLowConfidenceFrames} low-confidence frames ignored). Observed ${kneeBendCheck.status.toLowerCase()} and ${inwardKneeCheck.status.toLowerCase()}.`
+    : `Analyzed ${landingFramesAnalyzed} clear frames (${ignoredLowConfidenceFrames} low-confidence frames ignored), with minimal vertical jump lift detected. Observed ${kneeBendCheck.status.toLowerCase()} and ${inwardKneeCheck.status.toLowerCase()}.`;
+
+  return {
+    sourceLabel: 'Live pose tracking',
+    totalFrames,
+    clearFramesUsed,
+    ignoredLowConfidenceFrames,
+    landingFramesAnalyzed,
+    avgConfidencePercent,
+    hasLowerBodyData: true,
+    jumpDetected,
+    peakLandingTimeSec: Number(peakFrame.timeSec.toFixed(1)),
+    kneeBendDeg,
+    leftKneeBendDeg,
+    rightKneeBendDeg,
+    kneeBendCheck,
+    inwardKneeCheck,
+    summary,
+  };
+}
+
+export function createSampleDemoAnalysis(): PoseClipAnalysis {
+  return {
+    sourceLabel: 'Sample demo clip',
+    totalFrames: 120,
+    clearFramesUsed: 120,
+    ignoredLowConfidenceFrames: 0,
+    landingFramesAnalyzed: 7,
+    avgConfidencePercent: 99,
+    hasLowerBodyData: true,
+    jumpDetected: true,
+    peakLandingTimeSec: 2.1,
+    kneeBendDeg: 61,
+    leftKneeBendDeg: 62,
+    rightKneeBendDeg: 60,
+    kneeBendCheck: {
+      label: 'Knee bend',
+      status: 'Soft bend (~61°)',
+      explanation:
+        'Across 7 clear landing frames, knees bent ~61° (L 62° / R 60°), showing clear flexion to absorb the landing.',
+    },
+    inwardKneeCheck: {
+      label: 'Inward knee movement',
+      status: 'Aligned',
+      explanation:
+        'Across 7 clear landing frames, knee width averaged 98% of ankle stance width — no inward knee drift observed.',
+    },
+    summary:
+      'Demo sample clip: analyzed 7 clear landing frames around 2.1s. Observed soft knee bend (~61°) and aligned knees with 99% confidence.',
+  };
 }

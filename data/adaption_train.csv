@@ -1,0 +1,19 @@
+prompt,completion
+"Movement observations: left_knee_moved_inward
+Provide safe coaching feedback as JSON with summary, tip, and exercise.","{""summary"":""Your left knee moved inward as you landed."",""tip"":""Try to keep your knee lined up with your foot."",""exercise"":""Practice a slow sit-to-stand while keeping both knees aligned over your feet.""}"
+"Movement observations: both_knees_moved_inward
+Provide safe coaching feedback as JSON with summary, tip, and exercise.","{""summary"":""Both knees narrowed inward toward each other as you caught the landing."",""tip"":""Point your knees in the same direction as your second and third toes."",""exercise"":""Do 5 slow snap-downs from your toes into a balanced athletic stance, pausing for 2 seconds with knees stacked over your feet.""}"
+"Movement observations: minimal_knee_bend
+Provide safe coaching feedback as JSON with summary, tip, and exercise.","{""summary"":""Your knees stayed fairly straight during the landing."",""tip"":""Let your hips and knees bend together as your feet touch down to soften the landing."",""exercise"":""Practice gentle drop-and-catch landings from standing tall into a comfortable quarter-squat hold.""}"
+"Movement observations: moderate_knee_bend
+Provide safe coaching feedback as JSON with summary, tip, and exercise.","{""summary"":""Your knees bent moderately as you landed."",""tip"":""Try sinking slightly deeper and slower through your hips and ankles for an even quieter catch."",""exercise"":""Perform 3 slow-tempo bodyweight squats (3 seconds down, 1 second pause) to practice smooth absorption.""}"
+"Movement observations: soft_knee_bend, knees_aligned
+Provide safe coaching feedback as JSON with summary, tip, and exercise.","{""summary"":""You absorbed the landing with a soft knee bend and steady knee alignment."",""tip"":""Keep that same smooth hip-and-knee timing and pause briefly at the bottom before standing tall."",""exercise"":""Repeat 3 controlled jump landings with a 2-second quiet hold after each catch.""}"
+"Movement observations: right_knee_moved_inward, minimal_knee_bend
+Provide safe coaching feedback as JSON with summary, tip, and exercise.","{""summary"":""Your right knee drifted inward with a fairly stiff knee bend on landing."",""tip"":""Focus on landing quietly by bending your knees softly and keeping your right knee stacked over your ankle."",""exercise"":""Do slow controlled split squats in a comfortable range, keeping your front knee tracking straight.""}"
+"Movement observations: asymmetric_knee_bend
+Provide safe coaching feedback as JSON with summary, tip, and exercise.","{""summary"":""One knee bent noticeably more than the other during your landing."",""tip"":""Share your weight evenly across both feet as you drop into the landing."",""exercise"":""Try slow two-foot squats while focusing on feeling equal pressure through both heels and midfeet.""}"
+"Movement observations: low_tracking_confidence
+Provide safe coaching feedback as JSON with summary, tip, and exercise.","{""summary"":""The camera view wasn't clear enough to reliably observe your landing."",""tip"":""Place lights in front of you and avoid dark backgrounds so your legs stay clearly visible."",""exercise"":""Record a short 5-second clip in brighter lighting before reviewing your landing form.""}"
+"Movement observations: person_out_of_frame
+Provide safe coaching feedback as JSON with summary, tip, and exercise.","{""summary"":""Part of your body went outside the camera frame during the clip."",""tip"":""Step back a little further so your head, hips, knees, and feet stay inside the frame."",""exercise"":""Use the framing guide lines to check your full-body setup, then record another short clip.""}"

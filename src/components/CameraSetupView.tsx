@@ -19,17 +19,28 @@ import {
   RefreshCw,
   Activity,
   ShieldCheck,
+  RotateCcw,
+  Play,
+  Sparkles,
 } from 'lucide-react';
 import { DrawingUtils, PoseLandmarker } from '@mediapipe/tasks-vision';
 import { MOVEMENTS, getMovementById } from '../data/movements';
-import { MovementId, PreviewSource, RecordedSession } from '../types/coaching';
+import {
+  MovementId,
+  PoseClipAnalysis,
+  PreviewSource,
+  RecordedSession,
+} from '../types/coaching';
 import { drawSampleMovementFrame } from '../utils/sampleMotionRenderer';
 import { CameraStabilityMonitor } from '../utils/stabilityMonitor';
 import {
+  analyzeRecordedPoseFrames,
+  createSampleDemoAnalysis,
   createVideoPoseLandmarker,
   drawPoseSkeleton,
   evaluatePoseTrackingQuality,
   PoseQualityEvaluation,
+  RecordedPoseFrame,
 } from '../utils/poseLandmarker';
 import { FramingGuideOverlay } from './FramingGuideOverlay';
 
@@ -44,6 +55,17 @@ interface CameraSetupViewProps {
 
 type CameraStatus = 'idle' | 'requesting' | 'ready' | 'stopped' | 'denied' | 'unavailable';
 type ModelStatus = 'idle' | 'loading' | 'ready' | 'error';
+
+interface CapturedClipPreview {
+  source: PreviewSource;
+  durationSec: number;
+  videoUrl?: string;
+  sampleStartOffsetSec?: number;
+  poseAnalysis: PoseClipAnalysis;
+  stabilityPercent: number;
+}
+
+const CLIP_RECORD_DURATION_SEC = 5;
 
 const INITIAL_POSE_QUALITY: PoseQualityEvaluation = {
   status: 'missing',
@@ -81,6 +103,9 @@ export function CameraSetupView({
   const [activeCountdown, setActiveCountdown] = useState<number | null>(null);
   const [isRecording, setIsRecording] = useState<boolean>(false);
   const [elapsedSec, setElapsedSec] = useState<number>(0);
+  const [capturedClip, setCapturedClip] = useState<CapturedClipPreview | null>(null);
+  const [isReplaying, setIsReplaying] = useState<boolean>(true);
+  const [replayNonce, setReplayNonce] = useState<number>(0);
 
   // Real camera steadiness tracking
   const [stabilityPercent, setStabilityPercent] = useState<number>(98);
@@ -89,18 +114,27 @@ export function CameraSetupView({
   const [sampleAngleReadout, setSampleAngleReadout] = useState<string>('');
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const replayVideoRef = useRef<HTMLVideoElement | null>(null);
+  const replayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const poseCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const chunksRef = useRef<Blob[]>([]);
   const cameraRequestIdRef = useRef<number>(0);
   const poseLandmarkerRef = useRef<PoseLandmarker | null>(null);
   const modelLoadPromiseRef = useRef<Promise<PoseLandmarker> | null>(null);
   const stabilityMonitorRef = useRef<CameraStabilityMonitor | null>(null);
   const recordedStabilitySamplesRef = useRef<number[]>([]);
+  const recordedPoseFramesRef = useRef<RecordedPoseFrame[]>([]);
+  const isRecordingRef = useRef<boolean>(false);
   const recordingStartRef = useRef<number>(0);
   const sampleClockRef = useRef<number>(0);
   const sampleRecordStartOffsetRef = useRef<number>(0);
   const countdownTimerRef = useRef<number | null>(null);
+  const autoStopTimerRef = useRef<number | null>(null);
+  const capturedClipUrlRef = useRef<string | undefined>(undefined);
+  const handedOffUrlRef = useRef<string | undefined>(undefined);
 
   const clearPoseCanvas = useCallback(() => {
     const canvas = poseCanvasRef.current;
@@ -113,6 +147,15 @@ export function CameraSetupView({
 
   const stopStream = useCallback(() => {
     cameraRequestIdRef.current += 1;
+    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+      try {
+        recorderRef.current.onstop = null;
+        recorderRef.current.stop();
+      } catch {
+        // Ignore recorder stop errors during teardown
+      }
+      recorderRef.current = null;
+    }
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((track) => track.stop());
       streamRef.current = null;
@@ -123,12 +166,28 @@ export function CameraSetupView({
     clearPoseCanvas();
   }, [clearPoseCanvas]);
 
+  const clearTimers = useCallback(() => {
+    if (countdownTimerRef.current) {
+      window.clearInterval(countdownTimerRef.current);
+      countdownTimerRef.current = null;
+    }
+    if (autoStopTimerRef.current) {
+      window.clearTimeout(autoStopTimerRef.current);
+      autoStopTimerRef.current = null;
+    }
+  }, []);
+
   const stopCamera = useCallback(() => {
+    clearTimers();
+    isRecordingRef.current = false;
+    setIsRecording(false);
+    setActiveCountdown(null);
+    setElapsedSec(0);
     stopStream();
     setCameraStatus('stopped');
     setShowPoseRetryBanner(false);
     setPoseQuality(INITIAL_POSE_QUALITY);
-  }, [stopStream]);
+  }, [clearTimers, stopStream]);
 
   const startCamera = useCallback(async () => {
     stopStream();
@@ -210,19 +269,36 @@ export function CameraSetupView({
     }
   }, []);
 
-  // Close PoseLandmarker instance when leaving the camera setup view
+  // Close PoseLandmarker and revoke any un-analyzed ephemeral clip URL on unmount
   useEffect(() => {
     return () => {
+      clearTimers();
       if (poseLandmarkerRef.current) {
         poseLandmarkerRef.current.close();
         poseLandmarkerRef.current = null;
       }
       modelLoadPromiseRef.current = null;
+      if (
+        capturedClipUrlRef.current &&
+        capturedClipUrlRef.current !== handedOffUrlRef.current
+      ) {
+        URL.revokeObjectURL(capturedClipUrlRef.current);
+      }
     };
-  }, []);
+  }, [clearTimers]);
 
-  // Manage live camera lifecycle and model initialization when source === 'camera'
+  // Keep capturedClipUrlRef synced
   useEffect(() => {
+    capturedClipUrlRef.current = capturedClip?.videoUrl;
+  }, [capturedClip]);
+
+  // Manage live camera lifecycle and model initialization when source === 'camera' and not previewing a captured clip
+  useEffect(() => {
+    if (capturedClip !== null) {
+      stopStream();
+      return;
+    }
+
     if (source === 'camera') {
       startCamera();
       loadPoseModel();
@@ -237,11 +313,16 @@ export function CameraSetupView({
     return () => {
       stopStream();
     };
-  }, [source, startCamera, loadPoseModel, stopStream]);
+  }, [source, capturedClip, startCamera, loadPoseModel, stopStream]);
 
   // Real-time single-person MediaPipe Pose Landmarker tracking loop (in-browser only)
   useEffect(() => {
-    if (source !== 'camera' || cameraStatus !== 'ready' || modelStatus !== 'ready') {
+    if (
+      capturedClip !== null ||
+      source !== 'camera' ||
+      cameraStatus !== 'ready' ||
+      modelStatus !== 'ready'
+    ) {
       return;
     }
 
@@ -283,6 +364,14 @@ export function CameraSetupView({
             }
 
             const evaluation = evaluatePoseTrackingQuality(primaryPose);
+            if (isRecordingRef.current) {
+              recordedPoseFramesRef.current.push({
+                timeSec: Math.max(0, (performance.now() - recordingStartRef.current) / 1000),
+                landmarks: primaryPose ?? null,
+                confidencePercent: evaluation.confidencePercent,
+              });
+            }
+
             if (evaluation.status === 'ok') {
               consecutiveIssueFrames = 0;
             } else {
@@ -307,7 +396,7 @@ export function CameraSetupView({
       cancelAnimationFrame(rafId);
       clearPoseCanvas();
     };
-  }, [source, cameraStatus, modelStatus, showSkeleton, trackingGeneration, clearPoseCanvas]);
+  }, [source, capturedClip, cameraStatus, modelStatus, showSkeleton, trackingGeneration, clearPoseCanvas]);
 
   // Periodic camera stability sampling when live preview is active
   useEffect(() => {
@@ -332,7 +421,7 @@ export function CameraSetupView({
 
   // 60fps biomechanical sample video preview animation
   useEffect(() => {
-    if (source !== 'sample') return;
+    if (source !== 'sample' || capturedClip !== null) return;
 
     let rafId = 0;
     let lastTs = performance.now();
@@ -379,7 +468,54 @@ export function CameraSetupView({
 
     rafId = requestAnimationFrame(render);
     return () => cancelAnimationFrame(rafId);
-  }, [source, movementId, showGuides]);
+  }, [source, capturedClip, movementId, showGuides]);
+
+  // Playback loop for captured sample clip preview (plays once, restarts on Replay)
+  useEffect(() => {
+    if (!capturedClip || capturedClip.source !== 'sample') return;
+
+    let rafId = 0;
+    let localTime = 0;
+    let lastTs = performance.now();
+    const totalDur = Math.max(1.2, capturedClip.durationSec);
+    const offset = capturedClip.sampleStartOffsetSec ?? 0;
+
+    setIsReplaying(true);
+
+    const drawReplayFrame = (now: number) => {
+      const dt = Math.min(0.1, (now - lastTs) / 1000);
+      lastTs = now;
+      localTime = Math.min(totalDur, localTime + dt);
+
+      const canvas = replayCanvasRef.current;
+      if (canvas) {
+        const rect = canvas.getBoundingClientRect();
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const targetW = Math.max(320, Math.round(rect.width * dpr));
+        const targetH = Math.max(400, Math.round(rect.height * dpr));
+        if (canvas.width !== targetW || canvas.height !== targetH) {
+          canvas.width = targetW;
+          canvas.height = targetH;
+        }
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          drawSampleMovementFrame(ctx, canvas.width, canvas.height, movementId, offset + localTime, {
+            showGuides,
+            showKinematics: true,
+          });
+        }
+      }
+
+      if (localTime < totalDur) {
+        rafId = requestAnimationFrame(drawReplayFrame);
+      } else {
+        setIsReplaying(false);
+      }
+    };
+
+    rafId = requestAnimationFrame(drawReplayFrame);
+    return () => cancelAnimationFrame(rafId);
+  }, [capturedClip, replayNonce, movementId, showGuides]);
 
   // Elapsed recording timer
   useEffect(() => {
@@ -408,8 +544,41 @@ export function CameraSetupView({
     return map;
   }, [movement]);
 
-  const finishRecordingSession = useCallback(
+  const buildSessionFromCapturedClip = useCallback(
+    (clip: CapturedClipPreview): RecordedSession => {
+      const avgStability = clip.stabilityPercent;
+      const label: 'Steady' | 'Slight movement' | 'Unsteady' =
+        avgStability >= 86
+          ? 'Steady'
+          : avgStability >= 70
+          ? 'Slight movement'
+          : 'Unsteady';
+
+      return {
+        id: `clip_${Date.now()}`,
+        movementId,
+        source: clip.source,
+        createdAt: new Date().toISOString(),
+        durationSec: Math.max(1.2, Number(clip.durationSec.toFixed(1))),
+        stabilityPercent: avgStability,
+        cameraSteadinessLabel: label,
+        videoUrl: clip.videoUrl,
+        sampleStartOffsetSec: clip.sampleStartOffsetSec,
+        poseAnalysis: clip.poseAnalysis,
+        cueStatuses: buildInitialCueStatuses(),
+        notes: '',
+      };
+    },
+    [movementId, buildInitialCueStatuses]
+  );
+
+  const finalizeCapturedClip = useCallback(
     (durationSec: number, videoUrl?: string, sampleOffset?: number) => {
+      clearTimers();
+      isRecordingRef.current = false;
+      setIsRecording(false);
+      setElapsedSec(0);
+
       const samples = recordedStabilitySamplesRef.current;
       const avgStability =
         samples.length > 0
@@ -418,52 +587,102 @@ export function CameraSetupView({
           ? 99
           : stabilityPercent;
 
-      const label: 'Steady' | 'Slight movement' | 'Unsteady' =
-        avgStability >= 86
-          ? 'Steady'
-          : avgStability >= 70
-          ? 'Slight movement'
-          : 'Unsteady';
+      const poseAnalysis =
+        source === 'sample'
+          ? createSampleDemoAnalysis()
+          : analyzeRecordedPoseFrames(recordedPoseFramesRef.current);
 
-      const session: RecordedSession = {
-        id: `clip_${Date.now()}`,
-        movementId,
+      setCapturedClip({
         source,
-        createdAt: new Date().toISOString(),
         durationSec: Math.max(1.2, Number(durationSec.toFixed(1))),
-        stabilityPercent: avgStability,
-        cameraSteadinessLabel: label,
         videoUrl,
         sampleStartOffsetSec: sampleOffset,
-        cueStatuses: buildInitialCueStatuses(),
-        notes: '',
-      };
-
-      setIsRecording(false);
-      setElapsedSec(0);
-      onRecordingComplete(session);
+        poseAnalysis,
+        stabilityPercent: avgStability,
+      });
+      setIsReplaying(true);
+      setReplayNonce((n) => n + 1);
     },
-    [movementId, source, stabilityPercent, buildInitialCueStatuses, onRecordingComplete]
+    [clearTimers, source, stabilityPercent]
   );
 
-  const beginCaptureNow = useCallback(() => {
-    // Live camera video stays in-browser for real-time pose tracking only (never recorded or uploaded)
-    if (source !== 'sample') {
+  const stopRecording = useCallback(() => {
+    if (!isRecordingRef.current) return;
+    clearTimers();
+    isRecordingRef.current = false;
+
+    if (source === 'sample') {
+      const duration = Math.min(
+        CLIP_RECORD_DURATION_SEC,
+        Math.max(movement.cycleDurationSec, (performance.now() - recordingStartRef.current) / 1000)
+      );
+      finalizeCapturedClip(duration, undefined, sampleRecordStartOffsetRef.current);
       return;
     }
 
+    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+      recorderRef.current.stop();
+    } else {
+      const duration = (performance.now() - recordingStartRef.current) / 1000;
+      finalizeCapturedClip(duration);
+    }
+  }, [clearTimers, source, movement.cycleDurationSec, finalizeCapturedClip]);
+
+  const beginCaptureNow = useCallback(() => {
+    clearTimers();
     recordedStabilitySamplesRef.current = [];
+    recordedPoseFramesRef.current = [];
     recordingStartRef.current = performance.now();
     setElapsedSec(0);
+    isRecordingRef.current = true;
     setIsRecording(true);
-    sampleRecordStartOffsetRef.current = sampleClockRef.current;
-  }, [source]);
 
-  const stopRecording = useCallback(() => {
-    if (!isRecording || source !== 'sample') return;
-    const duration = Math.max(movement.cycleDurationSec, (performance.now() - recordingStartRef.current) / 1000);
-    finishRecordingSession(duration, undefined, sampleRecordStartOffsetRef.current);
-  }, [isRecording, source, movement.cycleDurationSec, finishRecordingSession]);
+    autoStopTimerRef.current = window.setTimeout(() => {
+      stopRecording();
+    }, CLIP_RECORD_DURATION_SEC * 1000);
+
+    if (source === 'sample') {
+      sampleRecordStartOffsetRef.current = sampleClockRef.current;
+      return;
+    }
+
+    if (streamRef.current && typeof MediaRecorder !== 'undefined') {
+      chunksRef.current = [];
+      const preferredTypes = [
+        'video/webm;codecs=vp9',
+        'video/webm;codecs=vp8',
+        'video/webm',
+        'video/mp4',
+      ];
+      const mimeType = preferredTypes.find((t) => MediaRecorder.isTypeSupported(t));
+
+      try {
+        const recorder = mimeType
+          ? new MediaRecorder(streamRef.current, { mimeType })
+          : new MediaRecorder(streamRef.current);
+
+        recorder.ondataavailable = (e) => {
+          if (e.data && e.data.size > 0) {
+            chunksRef.current.push(e.data);
+          }
+        };
+
+        recorder.onstop = () => {
+          const duration = (performance.now() - recordingStartRef.current) / 1000;
+          const blob = new Blob(chunksRef.current, {
+            type: recorder.mimeType || 'video/webm',
+          });
+          const url = URL.createObjectURL(blob);
+          finalizeCapturedClip(duration, url);
+        };
+
+        recorderRef.current = recorder;
+        recorder.start(250);
+      } catch {
+        recorderRef.current = null;
+      }
+    }
+  }, [clearTimers, source, stopRecording, finalizeCapturedClip]);
 
   const handleRetryPoseTracking = useCallback(() => {
     setShowPoseRetryBanner(false);
@@ -485,21 +704,17 @@ export function CameraSetupView({
 
     // Cancel countdown if user taps again during countdown
     if (activeCountdown !== null) {
-      if (countdownTimerRef.current) {
-        window.clearInterval(countdownTimerRef.current);
-        countdownTimerRef.current = null;
-      }
+      clearTimers();
       setActiveCountdown(null);
       return;
     }
 
     if (source === 'camera' && cameraStatus !== 'ready') {
-      // Prompt camera retry if user taps record while camera is not ready
       startCamera();
       return;
     }
 
-    if (countdownSetting === 0 || source === 'sample') {
+    if (countdownSetting === 0) {
       beginCaptureNow();
       return;
     }
@@ -521,6 +736,33 @@ export function CameraSetupView({
     }, 1000);
   };
 
+  const handleReplayClip = () => {
+    if (!capturedClip) return;
+    if (capturedClip.source === 'camera' && replayVideoRef.current) {
+      replayVideoRef.current.currentTime = 0;
+      replayVideoRef.current.play().catch(() => {});
+    }
+    setIsReplaying(true);
+    setReplayNonce((n) => n + 1);
+  };
+
+  const handleAnalyzeClip = () => {
+    if (!capturedClip) return;
+    if (capturedClip.videoUrl) {
+      handedOffUrlRef.current = capturedClip.videoUrl;
+    }
+    const session = buildSessionFromCapturedClip(capturedClip);
+    onRecordingComplete(session);
+  };
+
+  const handleDiscardCapturedClip = () => {
+    if (capturedClip?.videoUrl && capturedClip.videoUrl !== handedOffUrlRef.current) {
+      URL.revokeObjectURL(capturedClip.videoUrl);
+    }
+    setCapturedClip(null);
+    setIsReplaying(false);
+  };
+
   const cycleCountdown = () => {
     if (isRecording || activeCountdown !== null) return;
     setCountdownSetting((prev) => (prev === 0 ? 3 : prev === 3 ? 5 : 0));
@@ -528,17 +770,35 @@ export function CameraSetupView({
 
   const handleSwitchSource = (next: PreviewSource) => {
     if (isRecording || activeCountdown !== null) return;
+    if (capturedClip) {
+      handleDiscardCapturedClip();
+    }
     onChangeSource(next);
   };
 
-  const handleQuickSampleReview = () => {
+  const handleLoadSampleClip = () => {
     if (isRecording || activeCountdown !== null) return;
-    finishRecordingSession(movement.cycleDurationSec * 2, undefined, 0);
+    if (source !== 'sample') {
+      onChangeSource('sample');
+    }
+    setCapturedClip({
+      source: 'sample',
+      durationSec: Number((movement.cycleDurationSec * 1.5).toFixed(1)),
+      sampleStartOffsetSec: 0,
+      poseAnalysis: createSampleDemoAnalysis(),
+      stabilityPercent: 99,
+    });
+    setIsReplaying(true);
+    setReplayNonce((n) => n + 1);
   };
 
-  const isCameraBlocked = source === 'camera' && (cameraStatus === 'denied' || cameraStatus === 'unavailable');
-  const isCameraStopped = source === 'camera' && cameraStatus === 'stopped';
-  const showCameraOverlay = !isCameraBlocked && !isCameraStopped;
+  const isCameraBlocked =
+    capturedClip === null &&
+    source === 'camera' &&
+    (cameraStatus === 'denied' || cameraStatus === 'unavailable');
+  const isCameraStopped =
+    capturedClip === null && source === 'camera' && cameraStatus === 'stopped';
+  const showCameraOverlay = capturedClip === null && !isCameraBlocked && !isCameraStopped;
 
   return (
     <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 pt-4 sm:pt-7 pb-10">
@@ -606,7 +866,50 @@ export function CameraSetupView({
           <div className="rounded-3xl overflow-hidden bg-[#0E1114] border border-[#1E242B] shadow-sm">
             {/* Viewfinder Canvas */}
             <div className="relative aspect-[3/4] sm:aspect-[4/4.6] max-h-[68vh] w-full bg-[#0E1114] overflow-hidden">
-              {source === 'camera' ? (
+              {capturedClip !== null ? (
+                <>
+                  {capturedClip.source === 'camera' && capturedClip.videoUrl ? (
+                    <video
+                      ref={replayVideoRef}
+                      src={capturedClip.videoUrl}
+                      autoPlay
+                      playsInline
+                      muted
+                      onEnded={() => setIsReplaying(false)}
+                      onPlay={() => setIsReplaying(true)}
+                      className={`w-full h-full object-cover ${
+                        facingMode === 'user' ? 'scale-x-[-1]' : ''
+                      }`}
+                    />
+                  ) : (
+                    <canvas
+                      ref={replayCanvasRef}
+                      className="w-full h-full block"
+                      aria-label={`Captured ${movement.name} clip preview`}
+                    />
+                  )}
+
+                  <div className="absolute top-0 inset-x-0 px-4 pt-3.5 pb-8 bg-gradient-to-b from-black/80 via-black/40 to-transparent flex items-center justify-between gap-2 text-white pointer-events-none">
+                    <div className="flex items-center gap-2 text-xs font-medium min-w-0">
+                      <CheckCircle2 className="w-4 h-4 text-[#4ADE80] shrink-0" aria-hidden="true" />
+                      <span className="truncate">
+                        {capturedClip.source === 'sample'
+                          ? `Sample ${movement.shortName} clip`
+                          : `Captured ${movement.shortName} clip`}
+                      </span>
+                    </div>
+                    <span className="font-mono text-xs text-white/85 tabular-nums shrink-0">
+                      {capturedClip.durationSec.toFixed(1)}s · {isReplaying ? 'Playing' : 'Ready'}
+                    </span>
+                  </div>
+
+                  <div className="absolute inset-x-4 bottom-4 rounded-2xl bg-[#13171C]/90 border border-white/15 p-3.5 text-white backdrop-blur-sm">
+                    <p className="text-xs text-white/85 leading-relaxed">
+                      {capturedClip.poseAnalysis.summary}
+                    </p>
+                  </div>
+                </>
+              ) : source === 'camera' ? (
                 <>
                   <video
                     ref={videoRef}
@@ -834,7 +1137,9 @@ export function CameraSetupView({
                   {isRecording ? (
                     <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-lg bg-[#E84A27] text-white font-mono text-xs font-semibold tabular-nums shrink-0">
                       <span className="w-2 h-2 rounded-full bg-white animate-pulse" aria-hidden="true" />
-                      <span>REC {formatElapsed(elapsedSec)}</span>
+                      <span>
+                        REC {formatElapsed(Math.min(elapsedSec, CLIP_RECORD_DURATION_SEC))} / {CLIP_RECORD_DURATION_SEC}.0s
+                      </span>
                     </div>
                   ) : (
                     <span className="font-mono text-xs text-white/85 tabular-nums shrink-0">
@@ -848,14 +1153,26 @@ export function CameraSetupView({
                 </div>
               )}
 
-              {/* Giant Countdown Overlay (lets user prop phone and step back!) */}
+              {/* Short clip recording progress bar */}
+              {isRecording && (
+                <div className="absolute bottom-0 inset-x-0 h-1.5 bg-white/15 z-20" aria-hidden="true">
+                  <div
+                    className="h-full bg-[#E84A27] transition-[width] duration-100"
+                    style={{
+                      width: `${Math.min(100, (elapsedSec / CLIP_RECORD_DURATION_SEC) * 100)}%`,
+                    }}
+                  />
+                </div>
+              )}
+
+              {/* Giant Countdown Overlay (lets user step back before short jump-landing clip!) */}
               {activeCountdown !== null && (
-                <div className="absolute inset-0 bg-black/55 backdrop-blur-[2px] flex flex-col items-center justify-center text-white p-6 text-center">
+                <div className="absolute inset-0 bg-black/55 backdrop-blur-[2px] flex flex-col items-center justify-center text-white p-6 text-center z-20">
                   <span className="font-display text-7xl sm:text-8xl font-bold tabular-nums leading-none">
                     {activeCountdown}
                   </span>
                   <p className="mt-3 text-sm font-medium text-white/90">
-                    Step back so your full body is visible
+                    Step back — recording {CLIP_RECORD_DURATION_SEC}s {movement.name.toLowerCase()} clip next
                   </p>
                   <button
                     type="button"
@@ -870,15 +1187,66 @@ export function CameraSetupView({
 
             {/* Thumb-Zone Bottom Capture Deck */}
             <div className="px-4 sm:px-6 py-4 bg-[#12161B] border-t border-white/10">
-              {source === 'camera' ? (
+              {capturedClip !== null ? (
                 <div className="space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    {/* Left Utility Controls: Skeleton & Guide toggles */}
-                    <div className="flex items-center gap-1.5 sm:gap-2">
+                    <button
+                      type="button"
+                      onClick={handleDiscardCapturedClip}
+                      className="min-h-[44px] px-3.5 rounded-xl bg-white/8 hover:bg-white/14 text-white text-xs sm:text-sm font-medium inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+                    >
+                      <Camera className="w-4 h-4 text-white/80" aria-hidden="true" />
+                      <span>New Clip</span>
+                    </button>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleReplayClip}
+                        className="min-h-[44px] px-4 py-2 rounded-xl bg-white/14 hover:bg-white/22 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+                      >
+                        <RotateCcw className="w-4 h-4" aria-hidden="true" />
+                        <span>Replay</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={handleAnalyzeClip}
+                        className="min-h-[44px] px-5 py-2 rounded-xl bg-[#E84A27] hover:bg-[#CF3D1D] text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+                      >
+                        <Sparkles className="w-4 h-4" aria-hidden="true" />
+                        <span>Analyze</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-center gap-1.5 text-[11px] text-white/65">
+                    <ShieldCheck className="w-3.5 h-3.5 text-[#4ADE80] shrink-0" aria-hidden="true" />
+                    <span>Clip stays in browser memory only · Never uploaded or saved to disk</span>
+                  </div>
+                </div>
+              ) : source === 'camera' ? (
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    {/* Left Utility Controls: Timer, Skeleton & Guide */}
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={cycleCountdown}
+                        disabled={isRecording || activeCountdown !== null}
+                        className="min-h-[44px] min-w-[44px] px-2.5 rounded-xl bg-white/8 hover:bg-white/14 text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-40 whitespace-nowrap"
+                        aria-label={`Self timer ${countdownSetting === 0 ? 'off' : `${countdownSetting} seconds`}`}
+                      >
+                        <Timer className="w-4 h-4 text-white/80" aria-hidden="true" />
+                        <span className="font-mono tabular-nums">
+                          {countdownSetting === 0 ? '0s' : `${countdownSetting}s`}
+                        </span>
+                      </button>
+
                       <button
                         type="button"
                         onClick={() => setShowSkeleton((s) => !s)}
-                        className={`min-h-[44px] px-3 rounded-xl text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+                        className={`min-h-[44px] px-2.5 rounded-xl text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
                           showSkeleton
                             ? 'bg-white/18 text-white'
                             : 'bg-white/6 text-white/65 hover:bg-white/12 hover:text-white'
@@ -887,13 +1255,13 @@ export function CameraSetupView({
                         aria-label="Toggle pose skeleton overlay"
                       >
                         <Activity className="w-4 h-4 text-[#4ADE80]" aria-hidden="true" />
-                        <span>Skeleton</span>
+                        <span className="hidden sm:inline">Skeleton</span>
                       </button>
 
                       <button
                         type="button"
                         onClick={() => setShowGuides((g) => !g)}
-                        className={`min-h-[44px] px-3 rounded-xl text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+                        className={`min-h-[44px] px-2.5 rounded-xl text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
                           showGuides
                             ? 'bg-white/18 text-white'
                             : 'bg-white/6 text-white/65 hover:bg-white/12 hover:text-white'
@@ -906,24 +1274,53 @@ export function CameraSetupView({
                       </button>
                     </div>
 
-                    {/* Center/Primary Action: Stop Camera or Start Camera */}
+                    {/* Center/Primary Action: Record short clip + Stop/Start Camera */}
                     <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleRecordButtonClick}
+                        disabled={cameraStatus !== 'ready' && !isRecording && activeCountdown === null}
+                        className={`min-h-[44px] px-4 py-2 rounded-xl text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white ${
+                          isRecording
+                            ? 'bg-white text-[#11161C] hover:bg-white/90'
+                            : 'bg-[#E84A27] hover:bg-[#CF3D1D]'
+                        }`}
+                      >
+                        {isRecording ? (
+                          <>
+                            <Square className="w-4 h-4 fill-[#E84A27] text-[#E84A27]" aria-hidden="true" />
+                            <span>Stop ({Math.max(0, CLIP_RECORD_DURATION_SEC - elapsedSec).toFixed(1)}s)</span>
+                          </>
+                        ) : activeCountdown !== null ? (
+                          <>
+                            <Square className="w-4 h-4" aria-hidden="true" />
+                            <span>Cancel ({activeCountdown})</span>
+                          </>
+                        ) : (
+                          <>
+                            <Circle className="w-3.5 h-3.5 fill-white text-white" aria-hidden="true" />
+                            <span>Record ({CLIP_RECORD_DURATION_SEC}s)</span>
+                          </>
+                        )}
+                      </button>
+
                       {cameraStatus === 'ready' || cameraStatus === 'requesting' ? (
                         <button
                           type="button"
                           onClick={stopCamera}
-                          className="min-h-[44px] px-4 py-2 rounded-xl bg-[#E84A27] hover:bg-[#CF3D1D] text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+                          className="min-h-[44px] px-3 py-2 rounded-xl bg-white/12 hover:bg-white/20 text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+                          aria-label="Stop Camera"
                         >
-                          <VideoOff className="w-4 h-4" aria-hidden="true" />
+                          <VideoOff className="w-4 h-4 text-white/85" aria-hidden="true" />
                           <span>Stop Camera</span>
                         </button>
                       ) : (
                         <button
                           type="button"
                           onClick={startCamera}
-                          className="min-h-[44px] px-4 py-2 rounded-xl bg-[#E84A27] hover:bg-[#CF3D1D] text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+                          className="min-h-[44px] px-3 py-2 rounded-xl bg-white/12 hover:bg-white/20 text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
                         >
-                          <Video className="w-4 h-4" aria-hidden="true" />
+                          <Video className="w-4 h-4 text-white/85" aria-hidden="true" />
                           <span>Start Camera</span>
                         </button>
                       )}
@@ -933,7 +1330,7 @@ export function CameraSetupView({
                         onClick={() =>
                           setFacingMode((m) => (m === 'environment' ? 'user' : 'environment'))
                         }
-                        disabled={cameraStatus === 'stopped'}
+                        disabled={cameraStatus === 'stopped' || isRecording || activeCountdown !== null}
                         className="min-h-[44px] px-3 rounded-xl bg-white/8 hover:bg-white/14 text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-40 whitespace-nowrap"
                         aria-label="Switch front or rear camera"
                       >
@@ -943,9 +1340,19 @@ export function CameraSetupView({
                     </div>
                   </div>
 
-                  <div className="flex items-center justify-center gap-1.5 text-[11px] text-white/65">
-                    <ShieldCheck className="w-3.5 h-3.5 text-[#4ADE80] shrink-0" aria-hidden="true" />
-                    <span>Processed locally in your browser · Video is never uploaded or saved</span>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-white/65">
+                    <span className="inline-flex items-center gap-1.5">
+                      <ShieldCheck className="w-3.5 h-3.5 text-[#4ADE80] shrink-0" aria-hidden="true" />
+                      <span>Processed locally in your browser · Video is never uploaded or saved</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleLoadSampleClip}
+                      disabled={isRecording || activeCountdown !== null}
+                      className="text-white/85 hover:text-white underline underline-offset-2 font-medium disabled:opacity-40"
+                    >
+                      Try Sample Clip
+                    </button>
                   </div>
                 </div>
               ) : (
@@ -993,10 +1400,10 @@ export function CameraSetupView({
                       }`}
                       aria-label={
                         isRecording
-                          ? 'Stop sample review'
+                          ? 'Stop sample recording'
                           : activeCountdown !== null
                           ? 'Cancel countdown'
-                          : 'Capture sample clip'
+                          : 'Record sample clip'
                       }
                     >
                       {isRecording ? (
@@ -1009,22 +1416,23 @@ export function CameraSetupView({
                     </button>
                     <span className="mt-1.5 text-[11px] font-medium text-white/85 whitespace-nowrap">
                       {isRecording
-                        ? 'Stop & Review'
+                        ? 'Stop'
                         : activeCountdown !== null
                         ? 'Cancel'
-                        : 'Sample Clip'}
+                        : `Record (${CLIP_RECORD_DURATION_SEC}s)`}
                     </span>
                   </div>
 
-                  {/* Right Utility Control: Quick Sample Review */}
+                  {/* Right Utility Control: Instant Demo Sample Clip */}
                   <div className="flex items-center justify-end">
                     <button
                       type="button"
-                      onClick={handleQuickSampleReview}
+                      onClick={handleLoadSampleClip}
                       disabled={isRecording || activeCountdown !== null}
-                      className="min-h-[44px] px-3 rounded-xl bg-white/12 hover:bg-white/20 text-white text-xs font-medium inline-flex items-center justify-center transition-colors disabled:opacity-40 whitespace-nowrap"
+                      className="min-h-[44px] px-3 rounded-xl bg-white/12 hover:bg-white/20 text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-40 whitespace-nowrap"
                     >
-                      Review Clip
+                      <Play className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Sample Clip</span>
                     </button>
                   </div>
                 </div>

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Play,
   Pause,
@@ -11,9 +11,17 @@ import {
   BookmarkCheck,
   ShieldAlert,
   ChevronLeft,
+  Sparkles,
+  RefreshCw,
+  ShieldCheck,
 } from 'lucide-react';
 import { getMovementById } from '../data/movements';
-import { CueReviewStatus, RecordedSession } from '../types/coaching';
+import {
+  CoachingFeedbackResult,
+  CueReviewStatus,
+  RecordedSession,
+} from '../types/coaching';
+import { requestAdaptionCoaching } from '../utils/adaptionCoaching';
 import { drawSampleMovementFrame } from '../utils/sampleMotionRenderer';
 
 interface CoachingReviewViewProps {
@@ -41,12 +49,46 @@ export function CoachingReviewView({
   const [activePhaseLabel, setActivePhaseLabel] = useState<string>(movement.phases[0]?.label ?? '');
   const [angleReadout, setAngleReadout] = useState<string>('');
   const [savedToast, setSavedToast] = useState<boolean>(false);
+  const [coachingFeedback, setCoachingFeedback] = useState<CoachingFeedbackResult | null>(
+    session.coachingFeedback ?? null
+  );
+  const [isLoadingCoaching, setIsLoadingCoaching] = useState<boolean>(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const sampleTimeRef = useRef<number>(0);
+  const fetchedSessionIdRef = useRef<string | null>(null);
 
   const hasLiveVideo = session.source === 'camera' && Boolean(session.videoUrl);
+
+  const fetchModelCoaching = useCallback(
+    async (labels: string[]) => {
+      setIsLoadingCoaching(true);
+      const result = await requestAdaptionCoaching(labels);
+      setCoachingFeedback(result);
+      setIsLoadingCoaching(false);
+      onUpdateSession({
+        ...session,
+        coachingFeedback: result,
+      });
+    },
+    [session, onUpdateSession]
+  );
+
+  // Send detected movement labels ONLY (never video) to the trained Adaption model
+  useEffect(() => {
+    const labels = session.poseAnalysis?.observationLabels;
+    if (!labels || labels.length === 0) return;
+
+    if (session.coachingFeedback) {
+      setCoachingFeedback(session.coachingFeedback);
+      return;
+    }
+
+    if (fetchedSessionIdRef.current === session.id) return;
+    fetchedSessionIdRef.current = session.id;
+    fetchModelCoaching(labels);
+  }, [session.id, session.poseAnalysis, session.coachingFeedback, fetchModelCoaching]);
 
   // Sync live video playback speed & play/pause
   useEffect(() => {
@@ -406,6 +448,109 @@ export function CoachingReviewView({
 
         {/* RIGHT: Coaching Cues, Self-Check & Practice Drill */}
         <div className="lg:col-span-6 space-y-5">
+          {/* Trained Adaption Model Coaching Card (sends observation labels only, never video) */}
+          {session.poseAnalysis && session.poseAnalysis.observationLabels.length > 0 && (
+            <section className="rounded-2xl bg-white border border-[#E4E8ED] p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-[#E84A27] shrink-0" aria-hidden="true" />
+                  <h2 className="font-display text-base font-semibold text-[#11161C]">
+                    Coaching feedback
+                  </h2>
+                </div>
+
+                {isLoadingCoaching ? (
+                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#525E6C]">
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                    <span>Querying Adaption model…</span>
+                  </span>
+                ) : coachingFeedback ? (
+                  <span
+                    className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
+                      coachingFeedback.source === 'model'
+                        ? 'bg-[#DCFCE7] text-[#166534]'
+                        : 'bg-[#FEF3C7] text-[#92400E]'
+                    }`}
+                  >
+                    {coachingFeedback.source === 'model'
+                      ? 'Trained Adaption model'
+                      : 'Reviewed fallback'}
+                  </span>
+                ) : null}
+              </div>
+
+              {/* Observation labels sent (labels only, no video) */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#525E6C] mr-1">
+                  <ShieldCheck className="w-3.5 h-3.5 text-[#157F55]" aria-hidden="true" />
+                  <span>Labels sent (no video):</span>
+                </span>
+                {session.poseAnalysis.observationLabels.map((label) => (
+                  <code
+                    key={label}
+                    className="px-2 py-0.5 rounded-md bg-[#F2F4F7] border border-[#E4E8ED] text-[11px] font-mono text-[#11161C]"
+                  >
+                    {label}
+                  </code>
+                ))}
+              </div>
+
+              {isLoadingCoaching && !coachingFeedback ? (
+                <div className="rounded-xl bg-[#F7F8FA] border border-[#E4E8ED] p-4 text-xs text-[#525E6C]">
+                  Sending detected movement labels to our trained Adaption model…
+                </div>
+              ) : coachingFeedback ? (
+                <div className="space-y-3">
+                  <div className="rounded-xl bg-[#F7F8FA] border border-[#E4E8ED] p-3.5 space-y-2.5">
+                    <div>
+                      <p className="text-[11px] font-semibold uppercase tracking-wide text-[#525E6C]">
+                        Summary
+                      </p>
+                      <p className="mt-0.5 text-sm text-[#11161C] leading-relaxed">
+                        {coachingFeedback.response.summary}
+                      </p>
+                    </div>
+                    <div className="pt-2 border-t border-[#E4E8ED]">
+                      <p className="text-[11px] font-semibold uppercase tracking-wide text-[#525E6C]">
+                        Tip
+                      </p>
+                      <p className="mt-0.5 text-sm text-[#11161C] leading-relaxed">
+                        {coachingFeedback.response.tip}
+                      </p>
+                    </div>
+                    <div className="pt-2 border-t border-[#E4E8ED]">
+                      <p className="text-[11px] font-semibold uppercase tracking-wide text-[#E84A27]">
+                        Exercise
+                      </p>
+                      <p className="mt-0.5 text-sm text-[#11161C] leading-relaxed">
+                        {coachingFeedback.response.exercise}
+                      </p>
+                    </div>
+                  </div>
+
+                  {coachingFeedback.source === 'fallback' && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#525E6C]">
+                      <span>
+                        Showing reviewed fallback coaching ({coachingFeedback.fallbackReason})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          fetchModelCoaching(session.poseAnalysis!.observationLabels)
+                        }
+                        disabled={isLoadingCoaching}
+                        className="min-h-[34px] px-3 py-1 rounded-lg bg-[#F2F4F7] hover:bg-[#E5E9EF] text-[#11161C] font-medium inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Retry Model</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ) : null}
+            </section>
+          )}
+
           {/* Pose & Jump-Landing Observations Card (computed in-browser; observations + confidence only) */}
           {session.poseAnalysis && (
             <section className="rounded-2xl bg-white border border-[#E4E8ED] p-5 space-y-4">

@@ -54,6 +54,20 @@ export interface MovementObservationCheck {
   explanation: string;
 }
 
+export interface AdaptionCoachingResponse {
+  summary: string;
+  tip: string;
+  exercise: string;
+}
+
+export interface CoachingFeedbackResult {
+  source: 'model' | 'fallback';
+  modelName?: string;
+  fallbackReason?: string;
+  observationsSent: string[];
+  response: AdaptionCoachingResponse;
+}
+
 export interface PoseClipAnalysis {
   sourceLabel: 'Live pose tracking' | 'Sample demo clip';
   totalFrames: number;
@@ -69,6 +83,7 @@ export interface PoseClipAnalysis {
   rightKneeBendDeg?: number;
   kneeBendCheck?: MovementObservationCheck;
   inwardKneeCheck?: MovementObservationCheck;
+  observationLabels: string[];
   summary: string;
 }
 
@@ -85,6 +100,7 @@ export interface RecordedSession {
   /** Duration of the recorded clip for sample playback */
   sampleStartOffsetSec?: number;
   poseAnalysis?: PoseClipAnalysis;
+  coachingFeedback?: CoachingFeedbackResult;
   cueStatuses: Record<string, CueReviewStatus>;
   notes: string;
 }

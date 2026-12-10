@@ -1,14 +1,177 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
+import dotenv from 'dotenv';
 import fs from 'fs';
+import type { IncomingMessage, ServerResponse } from 'http';
 import path from 'path';
-import {defineConfig} from 'vite';
+import {defineConfig, type Connect} from 'vite';
+import {parseAndValidateCoachingResponse} from './src/utils/coachingSchema';
+
+dotenv.config();
+
+const DEFAULT_ADAPTION_MODEL =
+  'adaption_qwen3_5_2b_movement_coaching_feedba_348223bc';
+const ADAPTION_RESPONSES_URL =
+  'https://api.prod.adaptionlabs.ai/api/v1/responses';
+
+function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
+  res.statusCode = statusCode;
+  res.setHeader('Content-Type', 'application/json');
+  res.end(JSON.stringify(body));
+}
+
+function extractResponseText(payload: Record<string, unknown>): string {
+  if (typeof payload.output_text === 'string' && payload.output_text.trim()) {
+    return payload.output_text;
+  }
+  if (Array.isArray(payload.output)) {
+    for (const item of payload.output) {
+      if (item && typeof item === 'object' && Array.isArray((item as {content?: unknown}).content)) {
+        for (const part of (item as {content: Array<{text?: unknown}>}).content) {
+          if (typeof part?.text === 'string' && part.text.trim()) {
+            return part.text;
+          }
+        }
+      }
+    }
+  }
+  if (Array.isArray(payload.choices)) {
+    const first = payload.choices[0] as {message?: {content?: unknown}} | undefined;
+    if (typeof first?.message?.content === 'string') {
+      return first.message.content;
+    }
+  }
+  return '';
+}
+
+function mountAdaptionCoachingRoute(middlewares: Connect.Server): void {
+  middlewares.use(
+    '/api/coaching-feedback',
+    (req: IncomingMessage, res: ServerResponse, next: Connect.NextFunction) => {
+      if (req.method !== 'POST') {
+        if (req.method === 'GET') {
+          sendJson(res, 405, {ok: false, error: 'Method not allowed. Use POST with observation labels.'});
+          return;
+        }
+        next();
+        return;
+      }
+
+      const chunks: Buffer[] = [];
+      let byteLen = 0;
+      req.on('data', (chunk: Buffer) => {
+        byteLen += chunk.length;
+        if (byteLen <= 16 * 1024) {
+          chunks.push(chunk);
+        }
+      });
+
+      req.on('end', async () => {
+        if (byteLen > 16 * 1024) {
+          sendJson(res, 413, {ok: false, error: 'Payload too large. Send observation labels only.'});
+          return;
+        }
+
+        let body: {observations?: unknown};
+        try {
+          body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+        } catch {
+          sendJson(res, 400, {ok: false, error: 'Invalid JSON request body.'});
+          return;
+        }
+
+        const rawObs = Array.isArray(body.observations) ? body.observations : [];
+        const observations = rawObs
+          .filter((item): item is string => typeof item === 'string')
+          .map((s) => s.trim())
+          .filter((s) => /^[a-z0-9_]{1,64}$/i.test(s))
+          .slice(0, 12);
+
+        if (observations.length === 0) {
+          sendJson(res, 400, {ok: false, error: 'No valid movement observation labels provided.'});
+          return;
+        }
+
+        const apiKey = process.env.ADAPTION_API_KEY?.trim();
+        const modelName = process.env.ADAPTION_MODEL?.trim() || DEFAULT_ADAPTION_MODEL;
+
+        if (!apiKey) {
+          sendJson(res, 200, {
+            ok: false,
+            error: 'ADAPTION_API_KEY is not configured; using reviewed fallback coaching.',
+          });
+          return;
+        }
+
+        const prompt = `Movement observations: ${observations.join(', ')}\nProvide safe coaching feedback as JSON with summary, tip, and exercise.`;
+
+        try {
+          const upstream = await fetch(ADAPTION_RESPONSES_URL, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${apiKey}`,
+            },
+            body: JSON.stringify({
+              model: modelName,
+              input: prompt,
+            }),
+          });
+
+          const upstreamJson = (await upstream.json().catch(() => null)) as Record<
+            string,
+            unknown
+          > | null;
+
+          if (!upstream.ok || !upstreamJson) {
+            const errMsg =
+              (upstreamJson?.error as {message?: string} | undefined)?.message ||
+              (typeof upstreamJson?.detail === 'string' ? upstreamJson.detail : '') ||
+              `Adaption API returned HTTP ${upstream.status}`;
+            sendJson(res, 200, {ok: false, error: errMsg});
+            return;
+          }
+
+          const rawText = extractResponseText(upstreamJson);
+          const validated = parseAndValidateCoachingResponse(rawText);
+          if (!validated) {
+            sendJson(res, 200, {
+              ok: false,
+              error: 'Adaption response did not contain valid summary, tip, and exercise JSON.',
+            });
+            return;
+          }
+
+          sendJson(res, 200, {
+            ok: true,
+            modelName,
+            response: validated,
+          });
+        } catch (err) {
+          sendJson(res, 200, {
+            ok: false,
+            error: err instanceof Error ? err.message : 'Failed to reach Adaption API.',
+          });
+        }
+      });
+    }
+  );
+}
 
 export default defineConfig(() => {
   return {
     plugins: [
       react(),
       tailwindcss(),
+      {
+        name: 'adaption-coaching-api',
+        configureServer(server): void {
+          mountAdaptionCoachingRoute(server.middlewares);
+        },
+        configurePreviewServer(server): void {
+          mountAdaptionCoachingRoute(server.middlewares);
+        },
+      },
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.

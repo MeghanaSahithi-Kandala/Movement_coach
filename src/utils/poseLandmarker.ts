@@ -174,6 +174,8 @@ interface ClearLowerBodyFrame {
   ankleSpan: number;
   kneeSpan: number;
   hipSpan: number;
+  leftKneeInwardRatio: number;
+  rightKneeInwardRatio: number;
 }
 
 function isClearLowerBodyLandmark(lm: NormalizedLandmark | undefined): lm is NormalizedLandmark {
@@ -209,7 +211,10 @@ function buildKneeBendCheck(
   };
 }
 
-function buildInwardKneeCheck(landingFrames: ClearLowerBodyFrame[]) {
+function buildInwardKneeCheck(landingFrames: ClearLowerBodyFrame[]): {
+  check: { label: string; status: string; explanation: string };
+  labelTag: string | null;
+} {
   const avgAnkleSpan =
     landingFrames.reduce((sum, f) => sum + f.ankleSpan, 0) / landingFrames.length;
   const avgKneeSpan =
@@ -220,34 +225,60 @@ function buildInwardKneeCheck(landingFrames: ClearLowerBodyFrame[]) {
   const stanceRef = Math.max(avgAnkleSpan, avgHipSpan);
   if (stanceRef < 0.045) {
     return {
-      label: 'Inward knee movement',
-      status: 'Side angle — not measurable',
-      explanation:
-        'Left-to-right knee separation is too narrow to observe from a side camera angle. Use a front or 45° angle to check inward knee movement.',
+      check: {
+        label: 'Inward knee movement',
+        status: 'Side angle — not measurable',
+        explanation:
+          'Left-to-right knee separation is too narrow to observe from a side camera angle. Use a front or 45° angle to check inward knee movement.',
+      },
+      labelTag: null,
     };
   }
 
   const baseWidth = Math.max(avgAnkleSpan, avgHipSpan * 0.85);
   const ratioPercent = Math.round((avgKneeSpan / baseWidth) * 100);
+  const avgLeftRatio =
+    landingFrames.reduce((sum, f) => sum + f.leftKneeInwardRatio, 0) / landingFrames.length;
+  const avgRightRatio =
+    landingFrames.reduce((sum, f) => sum + f.rightKneeInwardRatio, 0) / landingFrames.length;
 
   if (ratioPercent >= 88) {
     return {
-      label: 'Inward knee movement',
-      status: 'Aligned',
-      explanation: `Across ${landingFrames.length} clear landing frames, knee width averaged ${ratioPercent}% of ankle stance width — no inward knee drift observed.`,
+      check: {
+        label: 'Inward knee movement',
+        status: 'Aligned',
+        explanation: `Across ${landingFrames.length} clear landing frames, knee width averaged ${ratioPercent}% of ankle stance width — no inward knee drift observed.`,
+      },
+      labelTag: 'knees_aligned',
     };
   }
+
+  const leftInward = avgLeftRatio < 0.88;
+  const rightInward = avgRightRatio < 0.88;
+  const sideTag =
+    leftInward && !rightInward
+      ? 'left_knee_moved_inward'
+      : rightInward && !leftInward
+      ? 'right_knee_moved_inward'
+      : 'both_knees_moved_inward';
+
   if (ratioPercent >= 74) {
     return {
-      label: 'Inward knee movement',
-      status: 'Slight inward movement',
-      explanation: `Across ${landingFrames.length} clear landing frames, knee width narrowed to ${ratioPercent}% of ankle stance width, showing slight inward movement.`,
+      check: {
+        label: 'Inward knee movement',
+        status: 'Slight inward movement',
+        explanation: `Across ${landingFrames.length} clear landing frames, knee width narrowed to ${ratioPercent}% of ankle stance width, showing slight inward movement.`,
+      },
+      labelTag: sideTag,
     };
   }
   return {
-    label: 'Inward knee movement',
-    status: 'Noticeable inward movement',
-    explanation: `Across ${landingFrames.length} clear landing frames, knee width narrowed to ${ratioPercent}% of ankle stance width, showing noticeable inward knee movement.`,
+    check: {
+      label: 'Inward knee movement',
+      status: 'Noticeable inward movement',
+      explanation: `Across ${landingFrames.length} clear landing frames, knee width narrowed to ${ratioPercent}% of ankle stance width, showing noticeable inward knee movement.`,
+    },
+    labelTag: sideTag,
   };
 }
 
@@ -274,6 +305,11 @@ export function analyzeRecordedPoseFrames(frames: RecordedPoseFrame[]): PoseClip
       const rightKneeInterior = jointAngleDeg(lm[24], lm[26], lm[28]);
       const leftKneeBendDeg = Math.max(0, 180 - leftKneeInterior);
       const rightKneeBendDeg = Math.max(0, 180 - rightKneeInterior);
+      const midX = (lm[23].x + lm[24].x) / 2;
+      const leftAnkleDist = Math.max(0.02, Math.abs(lm[27].x - midX));
+      const rightAnkleDist = Math.max(0.02, Math.abs(lm[28].x - midX));
+      const leftKneeDist = Math.abs(lm[25].x - midX);
+      const rightKneeDist = Math.abs(lm[26].x - midX);
 
       return {
         timeSec: f.timeSec,
@@ -285,6 +321,8 @@ export function analyzeRecordedPoseFrames(frames: RecordedPoseFrame[]): PoseClip
         ankleSpan: Math.abs(lm[27].x - lm[28].x),
         kneeSpan: Math.abs(lm[25].x - lm[26].x),
         hipSpan: Math.abs(lm[23].x - lm[24].x),
+        leftKneeInwardRatio: leftKneeDist / leftAnkleDist,
+        rightKneeInwardRatio: rightKneeDist / rightAnkleDist,
       };
     })
     .filter((item): item is ClearLowerBodyFrame => item !== null);
@@ -300,6 +338,7 @@ export function analyzeRecordedPoseFrames(frames: RecordedPoseFrame[]): PoseClip
       : 0;
 
   if (clearFramesUsed < MIN_CLEAR_LANDING_FRAMES) {
+    const trackedAny = frames.some((f) => Boolean(f.landmarks && f.landmarks.length > 0));
     return {
       sourceLabel: 'Live pose tracking',
       totalFrames,
@@ -309,6 +348,7 @@ export function analyzeRecordedPoseFrames(frames: RecordedPoseFrame[]): PoseClip
       avgConfidencePercent,
       hasLowerBodyData: false,
       jumpDetected: false,
+      observationLabels: [trackedAny ? 'low_tracking_confidence' : 'person_out_of_frame'],
       summary:
         totalFrames === 0
           ? 'No frames were captured. Step into full view and record again.'
@@ -368,8 +408,23 @@ export function analyzeRecordedPoseFrames(frames: RecordedPoseFrame[]): PoseClip
     rightKneeBendDeg,
     landingFramesAnalyzed
   );
-  const inwardKneeCheck = buildInwardKneeCheck(landingWindow);
+  const { check: inwardKneeCheck, labelTag: inwardLabelTag } = buildInwardKneeCheck(landingWindow);
   const peakFrame = clearFrames[landingPeakIdx];
+
+  const observationLabels: string[] = [];
+  if (inwardLabelTag) {
+    observationLabels.push(inwardLabelTag);
+  }
+  if (kneeBendDeg < 20) {
+    observationLabels.push('minimal_knee_bend');
+  } else if (kneeBendDeg < 35) {
+    observationLabels.push('moderate_knee_bend');
+  } else {
+    observationLabels.push('soft_knee_bend');
+  }
+  if (Math.abs(leftKneeBendDeg - rightKneeBendDeg) >= 15) {
+    observationLabels.push('asymmetric_knee_bend');
+  }
 
   const summary = jumpDetected
     ? `Analyzed ${landingFramesAnalyzed} clear landing frames around ${peakFrame.timeSec.toFixed(1)}s (${ignoredLowConfidenceFrames} low-confidence frames ignored). Observed ${kneeBendCheck.status.toLowerCase()} and ${inwardKneeCheck.status.toLowerCase()}.`
@@ -390,6 +445,7 @@ export function analyzeRecordedPoseFrames(frames: RecordedPoseFrame[]): PoseClip
     rightKneeBendDeg,
     kneeBendCheck,
     inwardKneeCheck,
+    observationLabels,
     summary,
   };
 }
@@ -420,6 +476,7 @@ export function createSampleDemoAnalysis(): PoseClipAnalysis {
       explanation:
         'Across 7 clear landing frames, knee width averaged 98% of ankle stance width — no inward knee drift observed.',
     },
+    observationLabels: ['soft_knee_bend', 'knees_aligned'],
     summary:
       'Demo sample clip: analyzed 7 clear landing frames around 2.1s. Observed soft knee bend (~61°) and aligned knees with 99% confidence.',
   };

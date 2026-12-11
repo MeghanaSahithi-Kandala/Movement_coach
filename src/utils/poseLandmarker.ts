@@ -287,7 +287,10 @@ function buildInwardKneeCheck(landingFrames: ClearLowerBodyFrame[]): {
  * strictly in the browser. Ignores low-confidence frames and returns movement
  * observations and tracking confidence only (no injury risk or diagnosis).
  */
-export function analyzeRecordedPoseFrames(frames: RecordedPoseFrame[]): PoseClipAnalysis {
+export function analyzeRecordedPoseFrames(
+  frames: RecordedPoseFrame[],
+  sourceLabel: PoseClipAnalysis['sourceLabel'] = 'Live pose tracking'
+): PoseClipAnalysis {
   const totalFrames = frames.length;
 
   const clearFrames: ClearLowerBodyFrame[] = frames
@@ -340,7 +343,7 @@ export function analyzeRecordedPoseFrames(frames: RecordedPoseFrame[]): PoseClip
   if (clearFramesUsed < MIN_CLEAR_LANDING_FRAMES) {
     const trackedAny = frames.some((f) => Boolean(f.landmarks && f.landmarks.length > 0));
     return {
-      sourceLabel: 'Live pose tracking',
+      sourceLabel,
       totalFrames,
       clearFramesUsed,
       ignoredLowConfidenceFrames,
@@ -431,7 +434,7 @@ export function analyzeRecordedPoseFrames(frames: RecordedPoseFrame[]): PoseClip
     : `Analyzed ${landingFramesAnalyzed} clear frames (${ignoredLowConfidenceFrames} low-confidence frames ignored), with minimal vertical jump lift detected. Observed ${kneeBendCheck.status.toLowerCase()} and ${inwardKneeCheck.status.toLowerCase()}.`;
 
   return {
-    sourceLabel: 'Live pose tracking',
+    sourceLabel,
     totalFrames,
     clearFramesUsed,
     ignoredLowConfidenceFrames,
@@ -448,6 +451,220 @@ export function analyzeRecordedPoseFrames(frames: RecordedPoseFrame[]): PoseClip
     observationLabels,
     summary,
   };
+}
+
+const ACCEPTED_VIDEO_EXTENSIONS = ['.mp4', '.mov', '.m4v', '.webm'];
+const ACCEPTED_VIDEO_MIME_PREFIXES = [
+  'video/mp4',
+  'video/quicktime',
+  'video/webm',
+  'video/x-m4v',
+];
+
+export const UPLOAD_ACCEPT_ATTRIBUTE =
+  'video/mp4,video/quicktime,video/webm,video/x-m4v,.mp4,.mov,.m4v,.webm';
+
+/**
+ * Validates that a user-selected file is a non-empty supported video format (MP4, MOV, M4V, WebM).
+ */
+export function validateUploadedVideoFile(file: File): string | null {
+  if (file.size === 0) {
+    return `"${file.name}" is empty (0 bytes). Please select a valid video file.`;
+  }
+
+  const lowerName = file.name.toLowerCase();
+  const hasSupportedExt = ACCEPTED_VIDEO_EXTENSIONS.some((ext) => lowerName.endsWith(ext));
+  const mime = (file.type || '').toLowerCase();
+  const hasSupportedMime = ACCEPTED_VIDEO_MIME_PREFIXES.some((prefix) => mime.startsWith(prefix));
+
+  if (!hasSupportedExt && !hasSupportedMime) {
+    return `Unsupported file format ("${file.name}"). Please upload an MP4, MOV, M4V, or WebM video.`;
+  }
+
+  return null;
+}
+
+export interface VideoUploadProgress {
+  stage: 'loading_model' | 'reading_video' | 'analyzing';
+  percent: number;
+  currentFrame: number;
+  totalFrames: number;
+  message: string;
+}
+
+export interface UploadedVideoAnalysisResult {
+  analysis: PoseClipAnalysis;
+  durationSec: number;
+  recordedFrames: RecordedPoseFrame[];
+}
+
+function waitForVideoEvent(
+  video: HTMLVideoElement,
+  eventName: 'loadeddata' | 'seeked',
+  timeoutMs: number,
+  signal?: AbortSignal
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+
+    let timer = 0;
+    const cleanup = () => {
+      window.clearTimeout(timer);
+      video.removeEventListener(eventName, onSuccess);
+      video.removeEventListener('error', onError);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const onSuccess = () => {
+      cleanup();
+      resolve();
+    };
+    const onError = () => {
+      cleanup();
+      reject(new Error('This video could not be decoded by your browser.'));
+    };
+    const onAbort = () => {
+      cleanup();
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+
+    timer = window.setTimeout(() => {
+      cleanup();
+      reject(
+        new Error(
+          'Timed out reading frames from this video. Try a shorter or standard H.264 MP4/MOV file.'
+        )
+      );
+    }, timeoutMs);
+
+    video.addEventListener(eventName, onSuccess, { once: true });
+    video.addEventListener('error', onError, { once: true });
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * Runs the same MediaPipe PoseLandmarker single-person tracking and landing analysis
+ * on a local uploaded video entirely in the browser (never uploaded or saved).
+ */
+export async function analyzeUploadedVideoFile(options: {
+  videoUrl: string;
+  signal?: AbortSignal;
+  onProgress?: (progress: VideoUploadProgress) => void;
+  onFrameSkeleton?: (
+    landmarks: NormalizedLandmark[] | null,
+    videoWidth: number,
+    videoHeight: number
+  ) => void;
+}): Promise<UploadedVideoAnalysisResult> {
+  const { videoUrl, signal, onProgress, onFrameSkeleton } = options;
+
+  onProgress?.({
+    stage: 'loading_model',
+    percent: 5,
+    currentFrame: 0,
+    totalFrames: 0,
+    message: 'Loading MediaPipe Pose Landmarker model…',
+  });
+
+  const landmarker = await createVideoPoseLandmarker();
+  const video = document.createElement('video');
+  video.muted = true;
+  video.playsInline = true;
+  video.preload = 'auto';
+  video.src = videoUrl;
+
+  try {
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+
+    onProgress?.({
+      stage: 'reading_video',
+      percent: 10,
+      currentFrame: 0,
+      totalFrames: 0,
+      message: 'Reading video metadata in your browser…',
+    });
+
+    if (video.readyState < 2) {
+      await waitForVideoEvent(video, 'loadeddata', 10000, signal);
+    }
+
+    const duration = video.duration;
+    if (!Number.isFinite(duration) || duration < 0.2 || video.videoWidth === 0 || video.videoHeight === 0) {
+      throw new Error(
+        'This video file is unreadable or too short to analyze. Please choose another MP4 or MOV video.'
+      );
+    }
+
+    const maxAnalyzeDurationSec = Math.min(duration, 20);
+    const maxSampleFrames = 150;
+    const stepSec = Math.max(1 / 12, maxAnalyzeDurationSec / maxSampleFrames);
+    const timestamps: number[] = [];
+    for (let t = 0; t <= maxAnalyzeDurationSec - 0.02; t += stepSec) {
+      timestamps.push(Number(t.toFixed(3)));
+    }
+    if (timestamps.length === 0) {
+      timestamps.push(0);
+    }
+
+    const recordedFrames: RecordedPoseFrame[] = [];
+    let lastTimestampMs = -1;
+
+    for (let i = 0; i < timestamps.length; i++) {
+      if (signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+
+      const t = timestamps[i];
+      if (Math.abs(video.currentTime - t) > 0.005) {
+        video.currentTime = t;
+        await waitForVideoEvent(video, 'seeked', 5000, signal);
+      }
+
+      const nowMs = Math.max(Math.round(t * 1000), lastTimestampMs + 1);
+      lastTimestampMs = nowMs;
+
+      const result = landmarker.detectForVideo(video, nowMs);
+      const primaryPose = result.landmarks?.[0] ?? null;
+      const evaluation = evaluatePoseTrackingQuality(primaryPose ?? undefined);
+
+      recordedFrames.push({
+        timeSec: t,
+        landmarks: primaryPose,
+        confidencePercent: evaluation.confidencePercent,
+      });
+
+      onFrameSkeleton?.(primaryPose, video.videoWidth, video.videoHeight);
+
+      const framePercent = 12 + Math.round(((i + 1) / timestamps.length) * 88);
+      onProgress?.({
+        stage: 'analyzing',
+        percent: Math.min(100, framePercent),
+        currentFrame: i + 1,
+        totalFrames: timestamps.length,
+        message: `Analyzing frame ${i + 1} of ${timestamps.length} (${Math.min(100, framePercent)}%)…`,
+      });
+    }
+
+    const analysis = analyzeRecordedPoseFrames(
+      recordedFrames,
+      'Uploaded video pose tracking'
+    );
+
+    return {
+      analysis,
+      durationSec: Number(duration.toFixed(1)),
+      recordedFrames,
+    };
+  } finally {
+    landmarker.close();
+    video.removeAttribute('src');
+    video.load();
+  }
 }
 
 export function createSampleDemoAnalysis(): PoseClipAnalysis {

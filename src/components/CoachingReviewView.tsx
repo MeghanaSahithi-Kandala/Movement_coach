@@ -59,7 +59,9 @@ export function CoachingReviewView({
   const sampleTimeRef = useRef<number>(0);
   const fetchedSessionIdRef = useRef<string | null>(null);
 
-  const hasLiveVideo = session.source === 'camera' && Boolean(session.videoUrl);
+  const hasLiveVideo =
+    (session.source === 'camera' || session.source === 'upload') &&
+    Boolean(session.videoUrl);
 
   const fetchModelCoaching = useCallback(
     async (labels: string[]) => {
@@ -237,7 +239,15 @@ export function CoachingReviewView({
               {movement.name} coaching review
             </h1>
             <p className="text-xs text-[#525E6C] tabular-nums">
-              {session.source === 'camera' ? 'Recorded clip' : 'Sample clip'} · {session.durationSec.toFixed(1)}s · Camera {session.cameraSteadinessLabel.toLowerCase()} ({session.stabilityPercent}%)
+              {session.source === 'camera'
+                ? 'Recorded clip'
+                : session.source === 'upload'
+                ? 'Uploaded clip'
+                : 'Sample clip'}{' '}
+              · {session.durationSec.toFixed(1)}s ·{' '}
+              {session.source === 'upload'
+                ? 'Browser-local analysis'
+                : `Camera ${session.cameraSteadinessLabel.toLowerCase()} (${session.stabilityPercent}%)`}
             </p>
           </div>
         </div>
@@ -274,7 +284,9 @@ export function CoachingReviewView({
                     }
                   }}
                   onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-                  className="w-full h-full object-cover"
+                  className={`w-full h-full ${
+                    session.source === 'upload' ? 'object-contain bg-[#0E1114]' : 'object-cover'
+                  }`}
                 />
               ) : (
                 <canvas

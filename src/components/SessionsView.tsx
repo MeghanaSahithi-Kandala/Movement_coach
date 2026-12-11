@@ -83,7 +83,13 @@ export function SessionsView({
                       {movement.name}
                     </h2>
                     <span className="text-xs text-[#525E6C] tabular-nums">
-                      {formatSessionDate(session.createdAt)} · {session.durationSec.toFixed(1)}s · {session.source === 'camera' ? 'Live camera' : 'Sample video'} · {session.stabilityPercent}% steady
+                      {formatSessionDate(session.createdAt)} · {session.durationSec.toFixed(1)}s ·{' '}
+                      {session.source === 'camera'
+                        ? 'Live camera'
+                        : session.source === 'upload'
+                        ? 'Uploaded video'
+                        : 'Sample video'}{' '}
+                      · {session.stabilityPercent}% steady
                     </span>
                   </div>
 

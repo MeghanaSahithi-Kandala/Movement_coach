@@ -7,7 +7,7 @@ export type MovementId =
 
 export type AppView = 'select' | 'capture' | 'review' | 'sessions';
 
-export type PreviewSource = 'camera' | 'sample';
+export type PreviewSource = 'camera' | 'upload' | 'sample';
 
 export type CueReviewStatus = 'unchecked' | 'solid' | 'focus';
 
@@ -69,7 +69,10 @@ export interface CoachingFeedbackResult {
 }
 
 export interface PoseClipAnalysis {
-  sourceLabel: 'Live pose tracking' | 'Sample demo clip';
+  sourceLabel:
+    | 'Live pose tracking'
+    | 'Uploaded video pose tracking'
+    | 'Sample demo clip';
   totalFrames: number;
   clearFramesUsed: number;
   ignoredLowConfidenceFrames: number;

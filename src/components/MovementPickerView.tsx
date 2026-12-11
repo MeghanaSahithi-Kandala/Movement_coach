@@ -1,4 +1,4 @@
-import { Video, ShieldAlert, PlayCircle } from 'lucide-react';
+import { Video, Upload, ShieldAlert, PlayCircle } from 'lucide-react';
 import { MOVEMENTS } from '../data/movements';
 import { MovementDefinition, MovementId, PreviewSource } from '../types/coaching';
 import { MovementCard } from './MovementCard';
@@ -21,16 +21,16 @@ export function MovementPickerView({
       {/* Editorial Hero Header */}
       <section className="max-w-3xl">
         <p className="text-xs font-medium text-[#525E6C] mb-2">
-          Movement coaching · Live camera or sample video
+          Movement coaching · Live camera, uploaded video, or sample clip
         </p>
         <h1 className="font-display text-3xl sm:text-4xl lg:text-[2.75rem] font-semibold tracking-tight text-[#11161C] leading-[1.12] [text-wrap:balance]">
           Choose a movement to review your form
         </h1>
         <p className="mt-3 text-base text-[#525E6C] leading-relaxed max-w-2xl">
-          Pick a specific pattern or select General Movement. Next, set your phone on a steady surface with your full body in frame to record or test with a sample clip.
+          Pick a movement pattern, then choose to use your live camera, upload a recorded video from your phone or computer, or try the sample clip.
         </p>
 
-        {/* Direct quick actions for desktop & mobile ergonomics */}
+        {/* Two primary choices + sample demo for desktop & mobile */}
         <div className="mt-5 flex flex-wrap items-center gap-3">
           <button
             type="button"
@@ -38,13 +38,22 @@ export function MovementPickerView({
             className="min-h-[46px] px-5 py-2.5 rounded-xl bg-[#E84A27] hover:bg-[#CF3D1D] text-white text-sm font-semibold inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E84A27] focus-visible:ring-offset-2"
           >
             <Video className="w-4 h-4" aria-hidden="true" />
-            <span>Set Up Camera</span>
+            <span>Use Live Camera</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onStartMovement(selectedMovementId, 'upload')}
+            className="min-h-[46px] px-5 py-2.5 rounded-xl bg-[#11161C] hover:bg-[#242C36] text-white text-sm font-semibold inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#11161C] focus-visible:ring-offset-2"
+          >
+            <Upload className="w-4 h-4" aria-hidden="true" />
+            <span>Upload a Recorded Video</span>
           </button>
 
           <button
             type="button"
             onClick={() => onStartMovement(selectedMovementId, 'sample')}
-            className="min-h-[46px] px-5 py-2.5 rounded-xl bg-white hover:bg-[#F0F2F5] text-[#11161C] border border-[#DCE1E8] text-sm font-medium inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#11161C] focus-visible:ring-offset-2"
+            className="min-h-[46px] px-4 py-2.5 rounded-xl bg-white hover:bg-[#F0F2F5] text-[#11161C] border border-[#DCE1E8] text-sm font-medium inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#11161C] focus-visible:ring-offset-2"
           >
             <PlayCircle className="w-4 h-4 text-[#525E6C]" aria-hidden="true" />
             <span>Try Sample Video</span>

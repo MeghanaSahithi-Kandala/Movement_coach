@@ -31,6 +31,11 @@ import {
 } from '../utils/healthPersonalization';
 import { requestAdaptionCoaching } from '../utils/adaptionCoaching';
 import { drawSampleMovementFrame } from '../utils/sampleMotionRenderer';
+import {
+  buildFormWarningsAndFixes,
+  drawRecordedPoseFrame,
+  interpolatePoseFrames,
+} from '../utils/poseReplay';
 
 interface CoachingReviewViewProps {
   session: RecordedSession;
@@ -62,6 +67,7 @@ export function CoachingReviewView({
   const [isPlaying, setIsPlaying] = useState<boolean>(true);
   const [speed, setSpeed] = useState<(typeof SPEEDS)[number]>(0.5);
   const [showOverlay, setShowOverlay] = useState<boolean>(true);
+  const [showReferenceForm, setShowReferenceForm] = useState<boolean>(false);
   const [currentTime, setCurrentTime] = useState<number>(0);
   const [videoDuration, setVideoDuration] = useState<number>(session.durationSec);
   const [activePhaseLabel, setActivePhaseLabel] = useState<string>(movement.phases[0]?.label ?? '');
@@ -74,12 +80,23 @@ export function CoachingReviewView({
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const refCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const sampleTimeRef = useRef<number>(0);
   const fetchedSessionIdRef = useRef<string | null>(null);
 
   const hasLiveVideo =
     (session.source === 'camera' || session.source === 'upload') &&
     Boolean(session.videoUrl);
+  const hasRealPoseReplay =
+    !hasLiveVideo &&
+    Array.isArray(session.replayPoseFrames) &&
+    session.replayPoseFrames.length > 0;
+  const isSampleDemo = session.source === 'sample';
+  const formWarnings = buildFormWarningsAndFixes(
+    session.poseAnalysis,
+    session.movementId,
+    session.detectedExercise?.movementStatus
+  );
 
   const fetchModelCoaching = useCallback(
     async (labels: string[]) => {
@@ -121,54 +138,79 @@ export function CoachingReviewView({
     }
   }, [hasLiveVideo, speed, isPlaying]);
 
-  // Sample video scrubbable canvas playback loop
+  // Real extracted MediaPipe skeleton replay (for saved sessions without raw video)
+  // OR sample demo animation ONLY when session.source === 'sample'.
   useEffect(() => {
-    if (hasLiveVideo) return;
+    if (hasLiveVideo || (!hasRealPoseReplay && !isSampleDemo)) return;
 
     let rafId = 0;
     let lastTs = performance.now();
     let lastUiSync = 0;
 
-    const totalLen = Math.max(movement.cycleDurationSec, session.durationSec);
+    const replayFrames = session.replayPoseFrames ?? [];
+    const maxReplayTime =
+      hasRealPoseReplay && replayFrames.length > 0
+        ? Math.max(0.5, replayFrames[replayFrames.length - 1].t)
+        : Math.max(movement.cycleDurationSec, session.durationSec);
+
+    const canvas = canvasRef.current;
+    const syncCanvasSize = () => {
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const w = Math.max(320, Math.round(rect.width * dpr));
+      const h = Math.max(400, Math.round(rect.height * dpr));
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+    };
+    syncCanvasSize();
+    const ro = typeof ResizeObserver !== 'undefined' && canvas ? new ResizeObserver(syncCanvasSize) : null;
+    if (ro && canvas) ro.observe(canvas);
 
     const drawFrame = (now: number) => {
-      const dt = Math.min(0.1, (now - lastTs) / 1000);
+      const dt = Math.min(0.05, (now - lastTs) / 1000);
       lastTs = now;
 
       if (isPlaying) {
-        sampleTimeRef.current = (sampleTimeRef.current + dt * speed) % totalLen;
+        sampleTimeRef.current = (sampleTimeRef.current + dt * speed) % maxReplayTime;
       }
 
-      const canvas = canvasRef.current;
       if (canvas) {
-        const rect = canvas.getBoundingClientRect();
-        const dpr = Math.min(window.devicePixelRatio || 1, 2);
-        const w = Math.max(320, Math.round(rect.width * dpr));
-        const h = Math.max(400, Math.round(rect.height * dpr));
-        if (canvas.width !== w || canvas.height !== h) {
-          canvas.width = w;
-          canvas.height = h;
-        }
         const ctx = canvas.getContext('2d');
         if (ctx) {
-          const offset = session.sampleStartOffsetSec ?? 0;
-          const info = drawSampleMovementFrame(
-            ctx,
-            canvas.width,
-            canvas.height,
-            session.movementId,
-            offset + sampleTimeRef.current,
-            {
+          if (hasRealPoseReplay && replayFrames.length > 0) {
+            const smoothFrame = interpolatePoseFrames(replayFrames, sampleTimeRef.current);
+            drawRecordedPoseFrame(ctx, canvas.width, canvas.height, smoothFrame, {
               showGuides: showOverlay,
-              showKinematics: showOverlay,
+              color: '#4ADE80',
+            });
+            if (now - lastUiSync > 90) {
+              lastUiSync = now;
+              setCurrentTime(sampleTimeRef.current);
+              setActivePhaseLabel('Your extracted MediaPipe skeleton');
+              setAngleReadout(`${sampleTimeRef.current.toFixed(1)}s / ${maxReplayTime.toFixed(1)}s`);
             }
-          );
-
-          if (now - lastUiSync > 90) {
-            lastUiSync = now;
-            setCurrentTime(sampleTimeRef.current);
-            setActivePhaseLabel(info.phaseLabel);
-            setAngleReadout(`${info.keyAngleLabel} ${info.keyAngleDeg}°`);
+          } else {
+            const offset = session.sampleStartOffsetSec ?? 0;
+            const info = drawSampleMovementFrame(
+              ctx,
+              canvas.width,
+              canvas.height,
+              session.movementId,
+              offset + sampleTimeRef.current,
+              {
+                showGuides: showOverlay,
+                showKinematics: showOverlay,
+              }
+            );
+            if (now - lastUiSync > 90) {
+              lastUiSync = now;
+              setCurrentTime(sampleTimeRef.current);
+              setActivePhaseLabel(`Sample demo · ${info.phaseLabel}`);
+              setAngleReadout(`${info.keyAngleLabel} ${info.keyAngleDeg}°`);
+            }
           }
         }
       }
@@ -177,8 +219,48 @@ export function CoachingReviewView({
     };
 
     rafId = requestAnimationFrame(drawFrame);
+    return () => {
+      cancelAnimationFrame(rafId);
+      ro?.disconnect();
+    };
+  }, [hasLiveVideo, hasRealPoseReplay, isSampleDemo, isPlaying, speed, showOverlay, session, movement.cycleDurationSec]);
+
+  // Separate Reference Form Guide skeleton loop (explicitly toggled by user)
+  useEffect(() => {
+    if (!showReferenceForm) return;
+    let rafId = 0;
+    let lastTs = performance.now();
+    let clock = 0;
+
+    const renderRef = (now: number) => {
+      const dt = Math.min(0.1, (now - lastTs) / 1000);
+      lastTs = now;
+      if (isPlaying) {
+        clock += dt * speed;
+      }
+      const canvas = refCanvasRef.current;
+      if (canvas) {
+        const rect = canvas.getBoundingClientRect();
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const w = Math.max(240, Math.round(rect.width * dpr));
+        const h = Math.max(300, Math.round(rect.height * dpr));
+        if (canvas.width !== w || canvas.height !== h) {
+          canvas.width = w;
+          canvas.height = h;
+        }
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          drawSampleMovementFrame(ctx, canvas.width, canvas.height, session.movementId, clock, {
+            showGuides: true,
+            showKinematics: true,
+          });
+        }
+      }
+      rafId = requestAnimationFrame(renderRef);
+    };
+    rafId = requestAnimationFrame(renderRef);
     return () => cancelAnimationFrame(rafId);
-  }, [hasLiveVideo, isPlaying, speed, showOverlay, session, movement.cycleDurationSec]);
+  }, [showReferenceForm, isPlaying, speed, session.movementId]);
 
   const effectiveDuration = Math.max(1, hasLiveVideo ? videoDuration : Math.max(movement.cycleDurationSec, session.durationSec));
 
@@ -340,12 +422,33 @@ export function CoachingReviewView({
                     session.source === 'upload' ? 'object-contain bg-[#0E1114]' : 'object-cover'
                   }`}
                 />
-              ) : (
+              ) : hasRealPoseReplay || isSampleDemo ? (
                 <canvas
                   ref={canvasRef}
                   className="w-full h-full block"
-                  aria-label={`Playback review of ${movement.name}`}
+                  aria-label={
+                    hasRealPoseReplay
+                      ? `Real extracted MediaPipe skeleton replay of ${movement.name}`
+                      : `Sample demo clip of ${movement.name}`
+                  }
                 />
+              ) : (
+                <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center text-white/80 space-y-3">
+                  <ShieldCheck className="w-8 h-8 text-[#4ADE80]" aria-hidden="true" />
+                  <p className="text-sm font-semibold text-white">
+                    Raw video is not saved for privacy
+                  </p>
+                  <p className="text-xs text-white/65 max-w-xs leading-relaxed">
+                    This earlier session was recorded before compact MediaPipe skeleton replay was enabled. All real metrics and observations below are from your session. Re-record to replay your extracted skeleton.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setShowReferenceForm(true)}
+                    className="min-h-[38px] px-4 py-1.5 rounded-xl bg-[#E84A27] hover:bg-[#CF3D1D] text-white text-xs font-semibold transition-colors"
+                  >
+                    Show Reference Form Skeleton
+                  </button>
+                </div>
               )}
 
               {/* Optional alignment grid overlay on live video */}
@@ -483,6 +586,44 @@ export function CoachingReviewView({
                 </div>
               </div>
             </div>
+          </div>
+
+          {/* Side-by-side Correct Form Reference Skeleton Toggle */}
+          <div className="rounded-2xl bg-white border border-[#E4E8ED] p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="font-display text-sm font-semibold text-[#11161C]">
+                  Correct form reference skeleton
+                </h2>
+                <p className="text-xs text-[#525E6C]">
+                  Separate technique guide — never mixed with your real MediaPipe extraction.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowReferenceForm((v) => !v)}
+                className={`min-h-[38px] px-3.5 rounded-xl text-xs font-semibold transition-colors ${
+                  showReferenceForm
+                    ? 'bg-[#11161C] text-white'
+                    : 'bg-[#F2F4F7] hover:bg-[#E6EAEF] text-[#11161C]'
+                }`}
+              >
+                {showReferenceForm ? 'Hide reference' : 'Compare correct form'}
+              </button>
+            </div>
+            {showReferenceForm && (
+              <div className="rounded-2xl overflow-hidden bg-[#0E1114] border border-[#1E242B]">
+                <div className="px-3 py-2 bg-black/50 text-[11px] font-medium text-white/85 flex items-center justify-between">
+                  <span>Reference guide: {movement.name}</span>
+                  <span className="text-[#4ADE80]">Correct-form example</span>
+                </div>
+                <canvas
+                  ref={refCanvasRef}
+                  className="w-full aspect-[4/3] block"
+                  aria-label={`Correct form reference skeleton for ${movement.name}`}
+                />
+              </div>
+            )}
           </div>
 
           {/* Clickable Phase Jump Bar */}
@@ -922,6 +1063,40 @@ export function CoachingReviewView({
                 <p className="mt-0.5">{discomfortGuidance.message}</p>
               </div>
             )}
+          </section>
+
+          {/* Real MediaPipe Form Warnings & How to Do It Right */}
+          <section
+            aria-label="Form warnings and corrective guidance"
+            className="rounded-2xl bg-white border border-[#E4E8ED] p-5 space-y-3"
+          >
+            <div>
+              <h2 className="font-display text-sm font-semibold text-[#11161C]">
+                Form warnings & how to do it right
+              </h2>
+              <p className="text-xs text-[#525E6C] mt-0.5">
+                Generated directly from your extracted MediaPipe pose analysis (not mock data).
+              </p>
+            </div>
+            <div className="space-y-2.5">
+              {formWarnings.map((w) => (
+                <div
+                  key={w.title}
+                  className={`rounded-xl border p-3.5 text-xs space-y-1 ${
+                    w.severity === 'warning'
+                      ? 'bg-[#FFF8F1] border-[#FED7AA] text-[#9A3412]'
+                      : w.severity === 'info'
+                      ? 'bg-[#F0F6FF] border-[#BFDBFE] text-[#1E3A8A]'
+                      : 'bg-[#ECFDF3] border-[#ABEFC6] text-[#065F46]'
+                  }`}
+                >
+                  <p className="font-semibold">{w.title}</p>
+                  <p className="leading-relaxed">
+                    <strong>Right way:</strong> {w.fix}
+                  </p>
+                </div>
+              ))}
+            </div>
           </section>
 
           {/* Non-Medical Disclaimer */}

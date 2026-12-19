@@ -29,6 +29,7 @@ import {
 import { DrawingUtils, NormalizedLandmark, PoseLandmarker } from '@mediapipe/tasks-vision';
 import { MOVEMENTS, getMovementById } from '../data/movements';
 import {
+  CompactPoseFrame,
   ExerciseDetectionResult,
   ExerciseSelectionMode,
   MovementId,
@@ -36,6 +37,7 @@ import {
   PreviewSource,
   RecordedSession,
 } from '../types/coaching';
+import { downsamplePoseFramesForReplay } from '../utils/poseReplay';
 import {
   ExerciseDetectionStabilizer,
   classifyExerciseWindow,
@@ -80,6 +82,7 @@ interface CapturedClipPreview {
   poseAnalysis: PoseClipAnalysis;
   stabilityPercent: number;
   detectedExercise?: ExerciseDetectionResult;
+  replayPoseFrames?: CompactPoseFrame[];
 }
 
 const CLIP_RECORD_DURATION_SEC = 5;
@@ -659,6 +662,7 @@ export function CameraSetupView({
         videoUrl: clip.videoUrl,
         sampleStartOffsetSec: clip.sampleStartOffsetSec,
         poseAnalysis: clip.poseAnalysis,
+        replayPoseFrames: clip.replayPoseFrames,
         cueStatuses: effectiveCueStatuses,
         notes: '',
       };
@@ -687,7 +691,9 @@ export function CameraSetupView({
           : analyzeRecordedPoseFrames(recordedPoseFramesRef.current);
 
       let detectedExercise: ExerciseDetectionResult | undefined;
+      let replayPoseFrames: CompactPoseFrame[] | undefined;
       if (source !== 'sample') {
+        replayPoseFrames = downsamplePoseFramesForReplay(recordedPoseFramesRef.current);
         const features = recordedPoseFramesRef.current
           .map((f) => extractExerciseFeatures(f.landmarks, f.timeSec, f.confidencePercent))
           .filter((item): item is ExerciseFeatureFrame => item !== null);
@@ -705,6 +711,7 @@ export function CameraSetupView({
         poseAnalysis,
         stabilityPercent: avgStability,
         detectedExercise,
+        replayPoseFrames,
       });
       setIsReplaying(true);
       setReplayNonce((n) => n + 1);
@@ -1080,6 +1087,7 @@ export function CameraSetupView({
         cameraSteadinessLabel: 'Steady',
         videoUrl: uploadedVideoUrl,
         poseAnalysis: result.analysis,
+        replayPoseFrames: downsamplePoseFramesForReplay(result.recordedFrames),
         cueStatuses: effectiveCueStatuses,
         notes: '',
       };

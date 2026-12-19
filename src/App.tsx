@@ -8,6 +8,7 @@ import {
 } from 'lucide-react';
 import {
   AppView,
+  FitnessPreferences,
   HealthProfile,
   MovementId,
   PreviewSource,
@@ -17,13 +18,17 @@ import {
 import { AuthProvider, useAuth } from './contexts/AuthContext';
 import { AuthView } from './components/AuthView';
 import { DashboardView } from './components/DashboardView';
+import { ProgramsView } from './components/ProgramsView';
 import { MovementPickerView } from './components/MovementPickerView';
 import { CameraSetupView } from './components/CameraSetupView';
 import { CoachingReviewView } from './components/CoachingReviewView';
+import { PerformanceProgressView } from './components/PerformanceProgressView';
 import { SessionsView } from './components/SessionsView';
 import { HealthProfileView } from './components/HealthProfileView';
 import { RecoveryPlanView } from './components/RecoveryPlanView';
+import { RecoveryProgressView } from './components/RecoveryProgressView';
 import { ProfileView } from './components/ProfileView';
+import { computeExerciseQualityScore } from './utils/movementQuality';
 import { loadSavedSessions, saveSessionsList } from './utils/sessionStorage';
 import {
   deleteUserSession,
@@ -33,9 +38,12 @@ import {
 } from './services/firestoreSessions';
 import {
   fetchUserHealthData,
+  loadLocalFitnessPreferences,
   loadLocalHealthData,
+  saveLocalFitnessPreferences,
   saveLocalHealthProfile,
   saveLocalRecoveryPlan,
+  saveUserFitnessPreferences,
   saveUserHealthProfile,
   saveUserRecoveryPlan,
 } from './services/firestoreHealth';
@@ -56,6 +64,8 @@ function MovementCoachShell() {
   const [sessions, setSessions] = useState<RecordedSession[]>([]);
   const [healthProfile, setHealthProfile] = useState<HealthProfile | null>(null);
   const [recoveryPlan, setRecoveryPlan] = useState<RecoveryPlan | null>(null);
+  const [fitnessPreferences, setFitnessPreferences] =
+    useState<FitnessPreferences | null>(null);
   const [sessionsLoading, setSessionsLoading] = useState<boolean>(false);
   const [sessionsError, setSessionsError] = useState<string>('');
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
@@ -87,6 +97,7 @@ function MovementCoachShell() {
             setSessions(remote);
             setHealthProfile(healthData.healthProfile);
             setRecoveryPlan(healthData.recoveryPlan);
+            setFitnessPreferences(healthData.fitnessPreferences);
           }
         } catch (err) {
           if (!cancelled) {
@@ -108,10 +119,12 @@ function MovementCoachShell() {
       if (isLocalPreviewMode) {
         const local = loadSavedSessions();
         const localHealth = loadLocalHealthData();
+        const localPrefs = loadLocalFitnessPreferences();
         if (!cancelled) {
           setSessions(local);
           setHealthProfile(localHealth.healthProfile);
           setRecoveryPlan(localHealth.recoveryPlan);
+          setFitnessPreferences(localPrefs);
           setLocalSessionCount(local.length);
         }
       } else {
@@ -119,6 +132,7 @@ function MovementCoachShell() {
           setSessions([]);
           setHealthProfile(null);
           setRecoveryPlan(null);
+          setFitnessPreferences(null);
         }
       }
     }
@@ -151,9 +165,16 @@ function MovementCoachShell() {
 
   const handleRecordingComplete = useCallback(
     (newSession: RecordedSession) => {
+      const qualityScore = computeExerciseQualityScore(
+        newSession.movementId,
+        newSession.poseAnalysis,
+        newSession.detectedExercise,
+        newSession.stabilityPercent
+      );
       const enriched: RecordedSession = {
         ...newSession,
         uid: user?.uid,
+        qualityScore,
         completionStatus: newSession.completionStatus ?? 'completed',
       };
       setSessions((prev) => [enriched, ...prev]);
@@ -283,6 +304,18 @@ function MovementCoachShell() {
     [isCloudSynced, user]
   );
 
+  const handleSaveFitnessPreferences = useCallback(
+    async (next: FitnessPreferences) => {
+      if (isCloudSynced && user) {
+        await saveUserFitnessPreferences(user.uid, next);
+      } else {
+        saveLocalFitnessPreferences(next);
+      }
+      setFitnessPreferences(next);
+    },
+    [isCloudSynced, user]
+  );
+
   if (authLoading) {
     return (
       <div className="min-h-screen bg-[#F7F8F9] text-[#11161C] flex items-center justify-center p-6">
@@ -305,9 +338,12 @@ function MovementCoachShell() {
 
   const showMobileBottomNav =
     view === 'dashboard' ||
+    view === 'programs' ||
+    view === 'performance' ||
     view === 'select' ||
     view === 'sessions' ||
     view === 'recovery' ||
+    view === 'recovery_progress' ||
     view === 'health' ||
     view === 'profile';
 
@@ -341,6 +377,28 @@ function MovementCoachShell() {
             </button>
             <button
               type="button"
+              onClick={() => setView('programs')}
+              className={`py-1 transition-colors whitespace-nowrap shrink-0 hover:text-[#11161C] ${
+                view === 'programs'
+                  ? 'text-[#11161C] underline underline-offset-8 decoration-2 decoration-[#E84A27]'
+                  : ''
+              }`}
+            >
+              Programs
+            </button>
+            <button
+              type="button"
+              onClick={() => setView('performance')}
+              className={`py-1 transition-colors whitespace-nowrap shrink-0 hover:text-[#11161C] ${
+                view === 'performance'
+                  ? 'text-[#11161C] underline underline-offset-8 decoration-2 decoration-[#E84A27]'
+                  : ''
+              }`}
+            >
+              Progress
+            </button>
+            <button
+              type="button"
               onClick={() => setView('select')}
               className={`py-1 transition-colors whitespace-nowrap shrink-0 hover:text-[#11161C] ${
                 view === 'select'
@@ -363,9 +421,9 @@ function MovementCoachShell() {
             </button>
             <button
               type="button"
-              onClick={() => setView('recovery')}
+              onClick={() => setView('recovery_progress')}
               className={`py-1 transition-colors whitespace-nowrap shrink-0 hover:text-[#11161C] ${
-                view === 'recovery' || view === 'health'
+                view === 'recovery_progress' || view === 'recovery' || view === 'health'
                   ? 'text-[#11161C] underline underline-offset-8 decoration-2 decoration-[#E84A27]'
                   : ''
               }`}
@@ -431,6 +489,31 @@ function MovementCoachShell() {
             onViewAllSessions={() => setView('sessions')}
             onOpenHealthProfile={() => setView('health')}
             onOpenRecoveryPlan={() => setView('recovery')}
+          />
+        )}
+
+        {view === 'programs' && (
+          <ProgramsView
+            initialPreferences={fitnessPreferences}
+            healthProfile={healthProfile}
+            recoveryPlan={recoveryPlan}
+            onSavePreferences={handleSaveFitnessPreferences}
+            onStartMovement={(id) => handleStartMovement(id, 'camera')}
+          />
+        )}
+
+        {view === 'performance' && (
+          <PerformanceProgressView sessions={sessions} />
+        )}
+
+        {view === 'recovery_progress' && (
+          <RecoveryProgressView
+            healthProfile={healthProfile}
+            recoveryPlan={recoveryPlan}
+            sessions={sessions}
+            onOpenHealthProfile={() => setView('health')}
+            onOpenRecoveryPlan={() => setView('recovery')}
+            onSaveRecoveryPlan={handleSaveRecoveryPlan}
           />
         )}
 
@@ -523,6 +606,28 @@ function MovementCoachShell() {
 
             <button
               type="button"
+              onClick={() => setView('programs')}
+              className={`py-1 transition-colors whitespace-nowrap shrink-0 hover:text-[#11161C] ${
+                view === 'programs'
+                  ? 'text-[#11161C] underline underline-offset-8 decoration-2 decoration-[#E84A27]'
+                  : ''
+              }`}
+            >
+              Programs
+            </button>
+            <button
+              type="button"
+              onClick={() => setView('performance')}
+              className={`py-1 transition-colors whitespace-nowrap shrink-0 hover:text-[#11161C] ${
+                view === 'performance'
+                  ? 'text-[#11161C] underline underline-offset-8 decoration-2 decoration-[#E84A27]'
+                  : ''
+              }`}
+            >
+              Progress
+            </button>
+            <button
+              type="button"
               onClick={() => setView('select')}
               className={`min-h-[48px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors ${
                 view === 'select' ? 'text-[#E84A27]' : 'text-[#525E6C]'
@@ -546,9 +651,9 @@ function MovementCoachShell() {
 
             <button
               type="button"
-              onClick={() => setView('recovery')}
+              onClick={() => setView('recovery_progress')}
               className={`py-1 transition-colors whitespace-nowrap shrink-0 hover:text-[#11161C] ${
-                view === 'recovery' || view === 'health'
+                view === 'recovery_progress' || view === 'recovery' || view === 'health'
                   ? 'text-[#11161C] underline underline-offset-8 decoration-2 decoration-[#E84A27]'
                   : ''
               }`}

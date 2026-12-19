@@ -47,8 +47,30 @@ function sanitizeSessionForFirestore(
   if (session.poseAnalysis) {
     clean.poseAnalysis = session.poseAnalysis;
   }
+  if (Array.isArray(session.replayPoseFrames) && session.replayPoseFrames.length > 0) {
+    // Ensure pts is always a flat number[] (Firestore rejects nested arrays)
+    clean.replayPoseFrames = session.replayPoseFrames.slice(0, 48).map((frame) => ({
+      t: frame.t,
+      pts: Array.isArray(frame.pts) ? frame.pts.flat() : [],
+    }));
+  }
   if (session.coachingFeedback) {
     clean.coachingFeedback = session.coachingFeedback;
+  }
+  if (session.qualityScore) {
+    clean.qualityScore = session.qualityScore;
+  }
+  if (typeof session.setsCompleted === 'number') {
+    clean.setsCompleted = session.setsCompleted;
+  }
+  if (typeof session.weightKg === 'number') {
+    clean.weightKg = session.weightKg;
+  }
+  if (session.difficulty) {
+    clean.difficulty = session.difficulty;
+  }
+  if (session.discomfortReport) {
+    clean.discomfortReport = session.discomfortReport;
   }
   if (typeof session.sampleStartOffsetSec === 'number') {
     clean.sampleStartOffsetSec = session.sampleStartOffsetSec;

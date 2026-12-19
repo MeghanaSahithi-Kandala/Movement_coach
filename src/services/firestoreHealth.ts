@@ -1,9 +1,14 @@
 import { doc, getDoc, setDoc } from 'firebase/firestore';
 import { db } from '../lib/firebase';
-import type { HealthProfile, RecoveryPlan } from '../types/coaching';
+import type {
+  FitnessPreferences,
+  HealthProfile,
+  RecoveryPlan,
+} from '../types/coaching';
 
 const LOCAL_HEALTH_KEY = 'movement_coach_health_profile_v1';
 const LOCAL_RECOVERY_KEY = 'movement_coach_recovery_plan_v1';
+const LOCAL_PREFS_KEY = 'movement_coach_fitness_prefs_v1';
 
 /**
  * Loads the authenticated user's optional health profile and recovery plan
@@ -13,22 +18,68 @@ const LOCAL_RECOVERY_KEY = 'movement_coach_recovery_plan_v1';
 export async function fetchUserHealthData(uid: string): Promise<{
   healthProfile: HealthProfile | null;
   recoveryPlan: RecoveryPlan | null;
+  fitnessPreferences: FitnessPreferences | null;
 }> {
   if (!db) {
-    return { healthProfile: null, recoveryPlan: null };
+    return { healthProfile: null, recoveryPlan: null, fitnessPreferences: null };
   }
   const snap = await getDoc(doc(db, 'users', uid));
   if (!snap.exists()) {
-    return { healthProfile: null, recoveryPlan: null };
+    return { healthProfile: null, recoveryPlan: null, fitnessPreferences: null };
   }
   const data = snap.data() as {
     healthProfile?: HealthProfile;
     recoveryPlan?: RecoveryPlan;
+    fitnessPreferences?: FitnessPreferences;
   };
   return {
     healthProfile: data.healthProfile ?? null,
     recoveryPlan: data.recoveryPlan ?? null,
+    fitnessPreferences: data.fitnessPreferences ?? null,
   };
+}
+
+export async function saveUserFitnessPreferences(
+  uid: string,
+  fitnessPreferences: FitnessPreferences
+): Promise<void> {
+  if (!db) {
+    throw new Error('Firestore is not configured.');
+  }
+  const clean = JSON.parse(
+    JSON.stringify({
+      ...fitnessPreferences,
+      updatedAt: new Date().toISOString(),
+    })
+  ) as FitnessPreferences;
+
+  await setDoc(
+    doc(db, 'users', uid),
+    {
+      uid,
+      fitnessPreferences: clean,
+      updatedAt: clean.updatedAt,
+    },
+    { merge: true }
+  );
+}
+
+export function loadLocalFitnessPreferences(): FitnessPreferences | null {
+  try {
+    const raw = localStorage.getItem(LOCAL_PREFS_KEY);
+    return raw ? (JSON.parse(raw) as FitnessPreferences) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveLocalFitnessPreferences(prefs: FitnessPreferences | null): void {
+  try {
+    if (!prefs) localStorage.removeItem(LOCAL_PREFS_KEY);
+    else localStorage.setItem(LOCAL_PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    // Ignore storage quota errors
+  }
 }
 
 export async function saveUserHealthProfile(

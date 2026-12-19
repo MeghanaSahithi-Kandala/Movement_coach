@@ -19,13 +19,23 @@ import { getMovementById } from '../data/movements';
 import {
   CoachingFeedbackResult,
   CueReviewStatus,
+  DiscomfortLevel,
+  HealthProfile,
   RecordedSession,
+  RecoveryPlan,
 } from '../types/coaching';
+import {
+  assessMovementSafety,
+  CONCERNING_SYMPTOMS,
+  evaluateDiscomfortSafety,
+} from '../utils/healthPersonalization';
 import { requestAdaptionCoaching } from '../utils/adaptionCoaching';
 import { drawSampleMovementFrame } from '../utils/sampleMotionRenderer';
 
 interface CoachingReviewViewProps {
   session: RecordedSession;
+  healthProfile?: HealthProfile | null;
+  recoveryPlan?: RecoveryPlan | null;
   onUpdateSession: (updated: RecordedSession) => void;
   onRecordAgain: () => void;
   onChangeMovement: () => void;
@@ -35,11 +45,19 @@ const SPEEDS = [0.25, 0.5, 1] as const;
 
 export function CoachingReviewView({
   session,
+  healthProfile = null,
+  recoveryPlan = null,
   onUpdateSession,
   onRecordAgain,
   onChangeMovement,
 }: CoachingReviewViewProps) {
   const movement = getMovementById(session.movementId);
+  const safetyCheck = assessMovementSafety(
+    session.movementId,
+    healthProfile,
+    recoveryPlan
+  );
+  const discomfortGuidance = evaluateDiscomfortSafety(session.discomfortReport);
 
   const [isPlaying, setIsPlaying] = useState<boolean>(true);
   const [speed, setSpeed] = useState<(typeof SPEEDS)[number]>(0.5);
@@ -218,6 +236,34 @@ export function CoachingReviewView({
     window.setTimeout(() => setSavedToast(false), 2200);
   };
 
+  const handleDiscomfortLevel = (level: DiscomfortLevel) => {
+    onUpdateSession({
+      ...session,
+      discomfortReport: {
+        level,
+        symptoms: session.discomfortReport?.symptoms ?? [],
+        notes: session.discomfortReport?.notes ?? '',
+        reportedAt: new Date().toISOString(),
+      },
+    });
+  };
+
+  const toggleSymptom = (symptom: string) => {
+    const current = session.discomfortReport?.symptoms ?? [];
+    const next = current.includes(symptom)
+      ? current.filter((s) => s !== symptom)
+      : [...current, symptom];
+    onUpdateSession({
+      ...session,
+      discomfortReport: {
+        level: session.discomfortReport?.level ?? 'mild',
+        symptoms: next,
+        notes: session.discomfortReport?.notes ?? '',
+        reportedAt: new Date().toISOString(),
+      },
+    });
+  };
+
   const focusCount = Object.values(session.cueStatuses).filter((s) => s === 'focus').length;
   const solidCount = Object.values(session.cueStatuses).filter((s) => s === 'solid').length;
 
@@ -248,6 +294,12 @@ export function CoachingReviewView({
               {session.source === 'upload'
                 ? 'Browser-local analysis'
                 : `Camera ${session.cameraSteadinessLabel.toLowerCase()} (${session.stabilityPercent}%)`}
+              {session.detectedExercise?.status === 'detected'
+                ? ` · Auto-detected (${session.detectedExercise.confidencePercent}% conf.)`
+                : ''}
+              {typeof session.repetitions === 'number' && session.repetitions > 0
+                ? ` · ~${session.repetitions} rep${session.repetitions === 1 ? '' : 's'}`
+                : ''}
             </p>
           </div>
         </div>
@@ -783,6 +835,93 @@ export function CoachingReviewView({
                 </button>
               </div>
             </div>
+          </section>
+
+          {/* Health Profile / Recovery Plan Safety Check */}
+          {safetyCheck.status !== 'permitted' && (
+            <div
+              role="alert"
+              className={`rounded-2xl border p-4 text-xs sm:text-sm space-y-1 ${
+                safetyCheck.status === 'restricted'
+                  ? 'bg-[#FEF3F2] border-[#FECDCA] text-[#B42318]'
+                  : 'bg-[#FFF8F1] border-[#FED7AA] text-[#9A3412]'
+              }`}
+            >
+              <p className="font-semibold">{safetyCheck.headline}</p>
+              {safetyCheck.reasons.map((r) => (
+                <p key={r} className="leading-relaxed">{r}</p>
+              ))}
+              <p className="font-medium pt-0.5">{safetyCheck.recommendedAction}</p>
+            </div>
+          )}
+
+          {/* Post-exercise Discomfort Check */}
+          <section className="rounded-2xl bg-white border border-[#E4E8ED] p-5 space-y-3">
+            <div>
+              <h2 className="font-display text-sm font-semibold text-[#11161C]">
+                Post-exercise discomfort check (optional)
+              </h2>
+              <p className="text-xs text-[#525E6C] mt-0.5">
+                Saved privately with this session. Never push through pain.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap gap-2">
+              {(['none', 'mild', 'moderate', 'severe'] as DiscomfortLevel[]).map((lvl) => {
+                const active = (session.discomfortReport?.level ?? 'none') === lvl;
+                return (
+                  <button
+                    key={lvl}
+                    type="button"
+                    onClick={() => handleDiscomfortLevel(lvl)}
+                    className={`min-h-[38px] px-3.5 rounded-xl text-xs font-semibold capitalize border transition-colors ${
+                      active
+                        ? lvl === 'severe' || lvl === 'moderate'
+                          ? 'bg-[#B42318] text-white border-[#B42318]'
+                          : 'bg-[#11161C] text-white border-[#11161C]'
+                        : 'bg-[#F3F5F7] text-[#11161C] border-transparent hover:bg-[#E6EAEF]'
+                    }`}
+                  >
+                    {lvl}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex flex-wrap gap-1.5">
+              {CONCERNING_SYMPTOMS.map((symptom) => {
+                const checked = session.discomfortReport?.symptoms?.includes(symptom) ?? false;
+                return (
+                  <button
+                    key={symptom}
+                    type="button"
+                    onClick={() => toggleSymptom(symptom)}
+                    className={`px-2.5 py-1.5 rounded-lg text-[11px] font-medium border transition-colors ${
+                      checked
+                        ? 'bg-[#FEF3F2] border-[#FECDCA] text-[#B42318]'
+                        : 'bg-white border-[#E4E8ED] text-[#525E6C] hover:text-[#11161C]'
+                    }`}
+                  >
+                    {symptom}
+                  </button>
+                );
+              })}
+            </div>
+
+            {discomfortGuidance.severity !== 'ok' && (
+              <div
+                role="alert"
+                className={`rounded-xl border p-3 text-xs leading-relaxed ${
+                  discomfortGuidance.severity === 'urgent' ||
+                  discomfortGuidance.severity === 'stop'
+                    ? 'bg-[#FEF3F2] border-[#FECDCA] text-[#B42318]'
+                    : 'bg-[#FFF8F1] border-[#FED7AA] text-[#9A3412]'
+                }`}
+              >
+                <p className="font-semibold">{discomfortGuidance.title}</p>
+                <p className="mt-0.5">{discomfortGuidance.message}</p>
+              </div>
+            )}
           </section>
 
           {/* Non-Medical Disclaimer */}

@@ -26,6 +26,20 @@ function extractResponseText(payload: Record<string, unknown>): string {
   }
   if (Array.isArray(payload.output)) {
     for (const item of payload.output) {
+      if (
+        item &&
+        typeof item === 'object' &&
+        (item as {type?: unknown}).type === 'message' &&
+        Array.isArray((item as {content?: unknown}).content)
+      ) {
+        for (const part of (item as {content: Array<{text?: unknown}>}).content) {
+          if (typeof part?.text === 'string' && part.text.trim()) {
+            return part.text;
+          }
+        }
+      }
+    }
+    for (const item of payload.output) {
       if (item && typeof item === 'object' && Array.isArray((item as {content?: unknown}).content)) {
         for (const part of (item as {content: Array<{text?: unknown}>}).content) {
           if (typeof part?.text === 'string' && part.text.trim()) {
@@ -94,65 +108,122 @@ function mountAdaptionCoachingRoute(middlewares: Connect.Server): void {
 
         const apiKey = process.env.ADAPTION_API_KEY?.trim();
         const modelName = process.env.ADAPTION_MODEL?.trim() || DEFAULT_ADAPTION_MODEL;
+        const rawGeminiKey = process.env.GEMINI_API_KEY?.trim() || '';
+        const geminiApiKey =
+          rawGeminiKey && rawGeminiKey !== 'MY_GEMINI_API_KEY' ? rawGeminiKey : '';
 
-        if (!apiKey) {
-          sendJson(res, 200, {
-            ok: false,
-            error: 'ADAPTION_API_KEY is not configured; using reviewed fallback coaching.',
-          });
-          return;
+        const prompt = `Movement observations: ${observations.join(', ')}\nRespond ONLY with a valid JSON object containing non-empty string keys "summary", "tip", and "exercise". Do not diagnose injuries or include markdown.`;
+
+        let adaptionError = '';
+
+        // 1. Primary: Trained Adaption Labs model (observation labels only)
+        if (apiKey) {
+          try {
+            const upstream = await fetch(ADAPTION_RESPONSES_URL, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${apiKey}`,
+              },
+              body: JSON.stringify({
+                model: modelName,
+                input: prompt,
+              }),
+            });
+
+            const upstreamJson = (await upstream.json().catch(() => null)) as Record<
+              string,
+              unknown
+            > | null;
+
+            if (upstream.ok && upstreamJson) {
+              const rawText = extractResponseText(upstreamJson);
+              const validated = parseAndValidateCoachingResponse(rawText);
+              if (validated) {
+                sendJson(res, 200, {
+                  ok: true,
+                  modelName,
+                  response: validated,
+                });
+                return;
+              }
+              adaptionError =
+                'Adaption response did not contain valid summary, tip, and exercise JSON.';
+            } else {
+              adaptionError =
+                (upstreamJson?.error as {message?: string} | undefined)?.message ||
+                (typeof upstreamJson?.detail === 'string' ? upstreamJson.detail : '') ||
+                `Adaption API returned HTTP ${upstream.status}`;
+            }
+          } catch (err) {
+            adaptionError =
+              err instanceof Error ? err.message : 'Failed to reach Adaption API.';
+          }
+        } else {
+          adaptionError = 'ADAPTION_API_KEY is not configured.';
         }
 
-        const prompt = `Movement observations: ${observations.join(', ')}\nProvide safe coaching feedback as JSON with summary, tip, and exercise.`;
+        // 2. Secondary: Gemini API fallback (observation labels only — never video or medical info)
+        if (geminiApiKey) {
+          try {
+            const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent?key=${encodeURIComponent(
+              geminiApiKey
+            )}`;
+            const geminiRes = await fetch(geminiUrl, {
+              method: 'POST',
+              headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({
+                contents: [
+                  {
+                    role: 'user',
+                    parts: [
+                      {
+                        text: `You are Movement Coach. Respond ONLY with valid JSON containing non-empty strings for keys "summary", "tip", and "exercise". Do not diagnose injuries or give medical advice.\n${prompt}`,
+                      },
+                    ],
+                  },
+                ],
+                generationConfig: {
+                  responseMimeType: 'application/json',
+                },
+              }),
+            });
+            const geminiJson = (await geminiRes.json().catch(() => null)) as {
+              candidates?: Array<{content?: {parts?: Array<{text?: string}>}}>;
+              error?: {message?: string};
+            } | null;
 
-        try {
-          const upstream = await fetch(ADAPTION_RESPONSES_URL, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${apiKey}`,
-            },
-            body: JSON.stringify({
-              model: modelName,
-              input: prompt,
-            }),
-          });
-
-          const upstreamJson = (await upstream.json().catch(() => null)) as Record<
-            string,
-            unknown
-          > | null;
-
-          if (!upstream.ok || !upstreamJson) {
-            const errMsg =
-              (upstreamJson?.error as {message?: string} | undefined)?.message ||
-              (typeof upstreamJson?.detail === 'string' ? upstreamJson.detail : '') ||
-              `Adaption API returned HTTP ${upstream.status}`;
-            sendJson(res, 200, {ok: false, error: errMsg});
-            return;
-          }
-
-          const rawText = extractResponseText(upstreamJson);
-          const validated = parseAndValidateCoachingResponse(rawText);
-          if (!validated) {
+            const geminiText =
+              geminiJson?.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
+            const validated = parseAndValidateCoachingResponse(geminiText);
+            if (geminiRes.ok && validated) {
+              sendJson(res, 200, {
+                ok: true,
+                modelName: 'gemini-flash-lite-latest',
+                response: validated,
+              });
+              return;
+            }
+            const gErr = geminiJson?.error?.message || `Gemini HTTP ${geminiRes.status}`;
             sendJson(res, 200, {
               ok: false,
-              error: 'Adaption response did not contain valid summary, tip, and exercise JSON.',
+              error: `${adaptionError} Gemini fallback failed (${gErr}); using reviewed fallback coaching.`,
+            });
+            return;
+          } catch (err) {
+            const gErr = err instanceof Error ? err.message : 'Failed to reach Gemini API.';
+            sendJson(res, 200, {
+              ok: false,
+              error: `${adaptionError} Gemini fallback failed (${gErr}); using reviewed fallback coaching.`,
             });
             return;
           }
-
-          sendJson(res, 200, {
-            ok: true,
-            modelName,
-            response: validated,
-          });
-        } catch (err) {
-          sendJson(res, 200, {
-            ok: false,
-            error: err instanceof Error ? err.message : 'Failed to reach Adaption API.',
-          });
         }
+
+        sendJson(res, 200, {
+          ok: false,
+          error: `${adaptionError} GEMINI_API_KEY is not configured; using reviewed fallback coaching.`,
+        });
       });
     }
   );

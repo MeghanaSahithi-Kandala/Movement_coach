@@ -80,7 +80,14 @@ export function SessionsView({
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
                     <h2 className="font-display text-base font-semibold text-[#11161C]">
-                      {movement.name}
+                      {session.exerciseName || movement.name}
+                      {session.detectedExercise && (
+                        <span className="ml-2 text-[11px] font-medium text-[#157F55]">
+                          {session.detectedExercise.status === 'detected'
+                            ? `Detected (${session.detectedExercise.confidencePercent}%)`
+                            : `MediaPipe: ${session.detectedExercise.exerciseName}`}
+                        </span>
+                      )}
                     </h2>
                     <span className="text-xs text-[#525E6C] tabular-nums">
                       {formatSessionDate(session.createdAt)} · {session.durationSec.toFixed(1)}s ·{' '}

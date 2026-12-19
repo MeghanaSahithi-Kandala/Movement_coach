@@ -1,15 +1,26 @@
 import { Video, Upload, ShieldAlert, PlayCircle } from 'lucide-react';
 import { MOVEMENTS } from '../data/movements';
-import { MovementDefinition, MovementId, PreviewSource } from '../types/coaching';
+import {
+  HealthProfile,
+  MovementDefinition,
+  MovementId,
+  PreviewSource,
+  RecoveryPlan,
+} from '../types/coaching';
+import { assessMovementSafety } from '../utils/healthPersonalization';
 import { MovementCard } from './MovementCard';
 
 interface MovementPickerViewProps {
   selectedMovementId: MovementId;
+  healthProfile?: HealthProfile | null;
+  recoveryPlan?: RecoveryPlan | null;
   onStartMovement: (movementId: MovementId, initialSource?: PreviewSource) => void;
 }
 
 export function MovementPickerView({
   selectedMovementId,
+  healthProfile = null,
+  recoveryPlan = null,
   onStartMovement,
 }: MovementPickerViewProps) {
   const handleSelect = (movement: MovementDefinition) => {
@@ -73,14 +84,29 @@ export function MovementPickerView({
         </div>
 
         <div className="mt-5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-5">
-          {MOVEMENTS.map((movement) => (
-            <MovementCard
-              key={movement.id}
-              movement={movement}
-              isSelected={movement.id === selectedMovementId}
-              onSelect={handleSelect}
-            />
-          ))}
+          {MOVEMENTS.map((movement) => {
+            const safety = assessMovementSafety(movement.id, healthProfile, recoveryPlan);
+            return (
+              <div key={movement.id} className="space-y-2">
+                <MovementCard
+                  movement={movement}
+                  isSelected={movement.id === selectedMovementId}
+                  onSelect={handleSelect}
+                />
+                {safety.status !== 'permitted' && (
+                  <p
+                    className={`text-[11px] font-medium px-2.5 py-1.5 rounded-lg border ${
+                      safety.status === 'restricted'
+                        ? 'bg-[#FEF3F2] border-[#FECDCA] text-[#B42318]'
+                        : 'bg-[#FFF8F1] border-[#FED7AA] text-[#9A3412]'
+                    }`}
+                  >
+                    {safety.headline}
+                  </p>
+                )}
+              </div>
+            );
+          })}
         </div>
       </section>
 

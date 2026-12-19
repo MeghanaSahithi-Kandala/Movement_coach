@@ -29,11 +29,19 @@ import {
 import { DrawingUtils, NormalizedLandmark, PoseLandmarker } from '@mediapipe/tasks-vision';
 import { MOVEMENTS, getMovementById } from '../data/movements';
 import {
+  ExerciseDetectionResult,
+  ExerciseSelectionMode,
   MovementId,
   PoseClipAnalysis,
   PreviewSource,
   RecordedSession,
 } from '../types/coaching';
+import {
+  ExerciseDetectionStabilizer,
+  classifyExerciseWindow,
+  extractExerciseFeatures,
+  type ExerciseFeatureFrame,
+} from '../utils/exerciseClassifier';
 import { drawSampleMovementFrame } from '../utils/sampleMotionRenderer';
 import { CameraStabilityMonitor } from '../utils/stabilityMonitor';
 import {
@@ -71,6 +79,7 @@ interface CapturedClipPreview {
   sampleStartOffsetSec?: number;
   poseAnalysis: PoseClipAnalysis;
   stabilityPercent: number;
+  detectedExercise?: ExerciseDetectionResult;
 }
 
 const CLIP_RECORD_DURATION_SEC = 5;
@@ -107,6 +116,16 @@ export function CameraSetupView({
   const [poseQuality, setPoseQuality] = useState<PoseQualityEvaluation>(INITIAL_POSE_QUALITY);
   const [showPoseRetryBanner, setShowPoseRetryBanner] = useState<boolean>(false);
   const [trackingGeneration, setTrackingGeneration] = useState<number>(0);
+  const [selectionMode, setSelectionMode] = useState<ExerciseSelectionMode>('auto');
+  const [liveDetection, setLiveDetection] = useState<ExerciseDetectionResult>({
+    movementId: movement.id,
+    exerciseName: movement.name,
+    confidencePercent: 0,
+    status: 'unclear',
+    movementStatus: 'Waiting for clear movement…',
+    message: 'Step into view and begin exercising to auto-detect, or choose manually.',
+    framesEvaluated: 0,
+  });
   const [countdownSetting, setCountdownSetting] = useState<0 | 3 | 5>(3);
   const [activeCountdown, setActiveCountdown] = useState<number | null>(null);
   const [isRecording, setIsRecording] = useState<boolean>(false);
@@ -155,6 +174,9 @@ export function CameraSetupView({
   const stabilityMonitorRef = useRef<CameraStabilityMonitor | null>(null);
   const recordedStabilitySamplesRef = useRef<number[]>([]);
   const recordedPoseFramesRef = useRef<RecordedPoseFrame[]>([]);
+  const exerciseStabilizerRef = useRef<ExerciseDetectionStabilizer>(
+    new ExerciseDetectionStabilizer()
+  );
   const isRecordingRef = useRef<boolean>(false);
   const recordingStartRef = useRef<number>(0);
   const sampleClockRef = useRef<number>(0);
@@ -403,9 +425,17 @@ export function CameraSetupView({
             }
 
             const evaluation = evaluatePoseTrackingQuality(primaryPose);
+            const liveTimeSec = isRecordingRef.current
+              ? Math.max(0, (performance.now() - recordingStartRef.current) / 1000)
+              : performance.now() / 1000;
+            const latestDetection = exerciseStabilizerRef.current.pushFrame(
+              primaryPose ?? null,
+              liveTimeSec,
+              evaluation.confidencePercent
+            );
             if (isRecordingRef.current) {
               recordedPoseFramesRef.current.push({
-                timeSec: Math.max(0, (performance.now() - recordingStartRef.current) / 1000),
+                timeSec: liveTimeSec,
                 landmarks: primaryPose ?? null,
                 confidencePercent: evaluation.confidencePercent,
               });
@@ -421,6 +451,9 @@ export function CameraSetupView({
               lastUiUpdateMs = nowMs;
               setPoseQuality(evaluation);
               setShowPoseRetryBanner(consecutiveIssueFrames >= 8);
+              if (selectionMode === 'auto') {
+                setLiveDetection(latestDetection);
+              }
             }
           }
         }
@@ -435,7 +468,7 @@ export function CameraSetupView({
       cancelAnimationFrame(rafId);
       clearPoseCanvas();
     };
-  }, [source, capturedClip, cameraStatus, modelStatus, showSkeleton, trackingGeneration, clearPoseCanvas]);
+  }, [source, capturedClip, cameraStatus, modelStatus, showSkeleton, trackingGeneration, selectionMode, clearPoseCanvas]);
 
   // Periodic camera stability sampling when live preview is active
   useEffect(() => {
@@ -593,10 +626,32 @@ export function CameraSetupView({
           ? 'Slight movement'
           : 'Unsteady';
 
+      // Always prefer the actual MediaPipe-detected movement when in Auto-detect mode
+      // (even when unclear -> 'general'), instead of falling back to the default movementId.
+      const effectiveMovementId: MovementId =
+        clip.source === 'sample'
+          ? movementId
+          : selectionMode === 'auto' && clip.detectedExercise
+          ? clip.detectedExercise.movementId
+          : movementId;
+      const effectiveMovement = getMovementById(effectiveMovementId);
+      const effectiveCueStatuses: Record<string, 'unchecked'> = {};
+      effectiveMovement.checkpoints.forEach((cp) => {
+        effectiveCueStatuses[cp.id] = 'unchecked';
+      });
+
       return {
         id: `clip_${Date.now()}`,
-        movementId,
+        movementId: effectiveMovementId,
+        exerciseName:
+          selectionMode === 'auto' && clip.detectedExercise
+            ? clip.detectedExercise.exerciseName
+            : effectiveMovement.name,
         source: clip.source,
+        selectionMode,
+        detectedExercise: clip.detectedExercise,
+        repetitions: clip.detectedExercise?.estimatedReps,
+        completionStatus: 'completed',
         createdAt: new Date().toISOString(),
         durationSec: Math.max(1.2, Number(clip.durationSec.toFixed(1))),
         stabilityPercent: avgStability,
@@ -604,11 +659,11 @@ export function CameraSetupView({
         videoUrl: clip.videoUrl,
         sampleStartOffsetSec: clip.sampleStartOffsetSec,
         poseAnalysis: clip.poseAnalysis,
-        cueStatuses: buildInitialCueStatuses(),
+        cueStatuses: effectiveCueStatuses,
         notes: '',
       };
     },
-    [movementId, buildInitialCueStatuses]
+    [movementId, selectionMode]
   );
 
   const finalizeCapturedClip = useCallback(
@@ -631,6 +686,17 @@ export function CameraSetupView({
           ? createSampleDemoAnalysis()
           : analyzeRecordedPoseFrames(recordedPoseFramesRef.current);
 
+      let detectedExercise: ExerciseDetectionResult | undefined;
+      if (source !== 'sample') {
+        const features = recordedPoseFramesRef.current
+          .map((f) => extractExerciseFeatures(f.landmarks, f.timeSec, f.confidencePercent))
+          .filter((item): item is ExerciseFeatureFrame => item !== null);
+        if (features.length > 0) {
+          // Always preserve the actual movement classified by MediaPipe (never overwrite with default)
+          detectedExercise = classifyExerciseWindow(features);
+        }
+      }
+
       setCapturedClip({
         source,
         durationSec: Math.max(1.2, Number(durationSec.toFixed(1))),
@@ -638,6 +704,7 @@ export function CameraSetupView({
         sampleStartOffsetSec: sampleOffset,
         poseAnalysis,
         stabilityPercent: avgStability,
+        detectedExercise,
       });
       setIsReplaying(true);
       setReplayNonce((n) => n + 1);
@@ -975,23 +1042,51 @@ export function CameraSetupView({
       if (!uploadedVideoUrl) return;
       handedOffUrlRef.current = uploadedVideoUrl;
 
+      const features = result.recordedFrames
+        .map((f) => extractExerciseFeatures(f.landmarks, f.timeSec, f.confidencePercent))
+        .filter((item): item is ExerciseFeatureFrame => item !== null);
+      const classified =
+        features.length > 0 ? classifyExerciseWindow(features) : undefined;
+      // Always store the actual MediaPipe-detected movement when in Auto-detect mode
+      // (including 'general' when unclear) instead of the default movementId.
+      const effectiveMovementId: MovementId =
+        selectionMode === 'auto' && classified
+          ? classified.movementId
+          : movementId;
+      const effectiveMovement = getMovementById(effectiveMovementId);
+      const effectiveCueStatuses: Record<string, 'unchecked'> = {};
+      effectiveMovement.checkpoints.forEach((cp) => {
+        effectiveCueStatuses[cp.id] = 'unchecked';
+      });
+
+      // Preserve the raw MediaPipe classification without overwriting it with the default/manual selection
+      const detectedExercise: ExerciseDetectionResult | undefined = classified;
+
       const session: RecordedSession = {
         id: `clip_${Date.now()}`,
-        movementId,
+        movementId: effectiveMovementId,
+        exerciseName:
+          selectionMode === 'auto' && classified
+            ? classified.exerciseName
+            : effectiveMovement.name,
         source: 'upload',
+        selectionMode,
+        detectedExercise,
+        repetitions: detectedExercise?.estimatedReps,
+        completionStatus: 'completed',
         createdAt: new Date().toISOString(),
         durationSec: Math.max(1.2, result.durationSec),
         stabilityPercent: result.analysis.avgConfidencePercent || 95,
         cameraSteadinessLabel: 'Steady',
         videoUrl: uploadedVideoUrl,
         poseAnalysis: result.analysis,
-        cueStatuses: buildInitialCueStatuses(),
+        cueStatuses: effectiveCueStatuses,
         notes: '',
       };
 
       onRecordingComplete(session);
     },
-    [uploadedVideoUrl, movementId, buildInitialCueStatuses, onRecordingComplete]
+    [uploadedVideoUrl, movementId, selectionMode, onRecordingComplete]
   );
 
   const handleAnalyzeUploadedVideo = async () => {
@@ -2198,17 +2293,72 @@ export function CameraSetupView({
             </ol>
           </section>
 
-          {/* Quick Movement Switcher */}
+          {/* Auto-Detect Exercise Status & Manual Switcher */}
           <section
-            aria-label="Switch movement"
-            className="rounded-2xl bg-white border border-[#E4E8ED] p-5"
+            aria-label="Exercise detection and selection"
+            className="rounded-2xl bg-white border border-[#E4E8ED] p-5 space-y-4"
           >
-            <div className="flex items-baseline justify-between gap-2 mb-3">
-              <h2 className="font-display text-sm font-semibold text-[#11161C]">
-                Switch movement
-              </h2>
-              <span className="text-xs text-[#525E6C]">Updates framing & sample</span>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="font-display text-sm font-semibold text-[#11161C]">
+                  Exercise detection
+                </h2>
+                <p className="text-xs text-[#525E6C]">
+                  Auto-detect via MediaPipe or pick manually
+                </p>
+              </div>
+              <div
+                role="group"
+                aria-label="Exercise selection mode"
+                className="inline-flex p-0.5 rounded-xl bg-[#F2F4F7]"
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectionMode('auto');
+                    exerciseStabilizerRef.current.reset();
+                  }}
+                  className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold transition-colors ${
+                    selectionMode === 'auto'
+                      ? 'bg-white text-[#11161C] shadow-xs'
+                      : 'text-[#525E6C] hover:text-[#11161C]'
+                  }`}
+                >
+                  Auto-detect
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectionMode('manual')}
+                  className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold transition-colors ${
+                    selectionMode === 'manual'
+                      ? 'bg-white text-[#11161C] shadow-xs'
+                      : 'text-[#525E6C] hover:text-[#11161C]'
+                  }`}
+                >
+                  Manual
+                </button>
+              </div>
             </div>
+
+            {selectionMode === 'auto' && (
+              <div className="rounded-xl bg-[#F7F8F9] border border-[#E4E8ED] p-3.5 text-xs space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-[#11161C]">
+                    {liveDetection.status === 'detected'
+                      ? `Detected: ${liveDetection.exerciseName}`
+                      : 'Exercise not yet confirmed'}
+                  </span>
+                  <span className="font-mono tabular-nums text-[#525E6C]">
+                    {liveDetection.confidencePercent > 0
+                      ? `${liveDetection.confidencePercent}% conf.`
+                      : 'Waiting'}
+                  </span>
+                </div>
+                <p className="text-[#525E6C] leading-relaxed">
+                  {liveDetection.movementStatus} — {liveDetection.message}
+                </p>
+              </div>
+            )}
 
             <div className="flex flex-wrap gap-2">
               {MOVEMENTS.map((m) => {
@@ -2218,7 +2368,10 @@ export function CameraSetupView({
                     key={m.id}
                     type="button"
                     disabled={isRecording || activeCountdown !== null || isAnalyzingUpload}
-                    onClick={() => onChangeMovement(m.id)}
+                    onClick={() => {
+                      setSelectionMode('manual');
+                      onChangeMovement(m.id);
+                    }}
                     className={`min-h-[44px] px-3.5 py-2 rounded-xl text-xs sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 ${
                       active
                         ? 'bg-[#11161C] text-white'
